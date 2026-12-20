@@ -96,7 +96,7 @@ impl Default for AppSettings { //Provider พร้อม | Local พร้อ�
             adblock_enabled: true,
             phishing_protection_enabled: true,
             study_focus_enabled: false,
-            default_search_engine: "duckduckgo".to_string(), //ใช้ duckduckgo ละกัน
+            default_search_engine: "duckduckgo".to_string(), //ใช้ duckduckgo เป็น standard ละกัน
             ai_provider: "ollama".to_string(),
             ai_endpoint: "http://127.0.0.1:11434".to_string(),
             ai_model: "llama3.2".to_string(),
