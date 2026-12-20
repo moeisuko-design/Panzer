@@ -1,6 +1,5 @@
 use serde::{Deserialize, Serialize};
 
-/// Top-level modules managed by the Meitnerium shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModuleId {
