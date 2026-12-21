@@ -24,7 +24,7 @@ pub struct CoreDb {
     conn: Connection,
 }
 
-impl CoreDb { //เปิดไฟล์ meitnerium.db จริงบนเครื่อง (ถ้ายังไม่มีจะสร้างให้) แล้วสั่ง init_schema() สร้างตารางทั้ง 3 อันอัตโนมัติ - Moei
+impl CoreDb { //เปิดไฟล์ db จริงบนเครื่อง (ถ้ายังไม่มีจะสร้างให้) แล้วสั่ง init_schema() สร้างตารางทั้ง 3 อันอัตโนมัติ - Moei
     pub fn open(path: &Path) -> DbResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
