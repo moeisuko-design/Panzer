@@ -39,7 +39,7 @@ pub struct StrokePoint {
 ///
 /// Ink strokes are rendered optimistically on the Canvas 2D layer first and
 /// batched into `DrawStrokePoints` to avoid per-frame IPC overhead.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] //Function หลักๆที่จะต้องมีในการใช้งานแอป - Moei
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] //Function หลักๆที่จะต้องมีในการใช้งานModuleของNote/Work - Moei
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreCommand {
     PanViewport { dx: f32, dy: f32 },
