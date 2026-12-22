@@ -52,18 +52,16 @@ Blocks distracting platforms from researching without lower your research qualit
 
 ปิดกั้นแพลตฟอร์มที่ทำให้เสียสมาธิจากการค้นคว้าโดยไม่ให้คุณภาพการค้นคว้าของคุณลดลง
 
-:::success
+
 >[!Note]
 >except Youtube, so you can indulge Youtube is for lecture video.
 >ยกเว้น Youtube, ดังนั้นคุณสามารถดื่มด่ำกับคลิปวิดีโอการบรรยายหรือการเรียน
 
 >[!Tip]
-
->:::success
 >Pressing  <kbd>Focus</kbd>  Top Right in browser to turn off `Study Focus Mode`.
 >
 >กดที่ <kbd>Focus</kbd> ขวาบนในเบราว์เซอร์เพื่อปิด `Study Focus Mode`
-:::success
+
 
 >At your favor, indeed.
 
@@ -100,13 +98,13 @@ Block Ad efficiently by `adblock-rust`&`EasyList`, video, music, and creator str
 
 # Phishing and Malware Protection
 
-:::info
-:information_source: Info
+
+
 >[!Important]
 >**Phishing & Malware Protection** is a built-in, highest-priority security layer checked before Study Focus Mode and Adblock. 
 >
 >**Phishing & Malware Protection** คือระบบป้องกันความปลอดภัยในตัวที่มีลำดับความสำคัญสูงสุด โดยจะตรวจสอบก่อน Study Focus Mode และ Adblock ทั้งในระดับ Network Request และ Popup (WebResourceRequested & NewWindowRequested)
-:::
+
 
 
 Protects you from phishing and malware links directly inside the browser engine using compact `O(1)` 64-bit hashes. Automatically fetches the live `URLhaus` feed in the background every 24 hours (offline-safe), and also supports local `PhishTank` and custom domain blocklists in `filters/`.
