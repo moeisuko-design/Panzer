@@ -188,6 +188,7 @@ Protects you from phishing and malware links directly inside the browser engine 
 
 - @Moei 
 - @rawitpriudom-cmd
+- @Maprang 
 
 
 
