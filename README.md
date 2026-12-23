@@ -183,6 +183,7 @@ Protects you from phishing and malware links directly inside the browser engine 
 - @Moei 
 - @rawitpriudom-cmd
 - @mumumeme9265-source
+- @mariInwza007
 
 
 
