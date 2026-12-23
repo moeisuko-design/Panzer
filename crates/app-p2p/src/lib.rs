@@ -1,6 +1,6 @@
-//! Shared P2P transport (`iroh 1.7`), Room Tickets with HMAC-SHA256 PSK auth,
-//! Host-Authoritative Star Topology for Note Friend (`loro` CRDT sync + Permission Tiers),
-//! and signed `iroh-gossip` Room Chat with anti-spam rate limiting and Host Mute / Kick.
+//! Shared P2P transport (`iroh 1.7`), Room Tickets with PBKDF2 + HMAC-SHA256 PSK auth,
+//! Host-Authoritative Star Topology for Note Friend (`loro` CRDT sync + Read-Only / Co-Editor + Lock & Host Approval),
+//! dedicated QUIC unidirectional asset streams, and signed `iroh-gossip` Room Chat with Host Mute / Kick.
 
 pub mod chat;
 pub mod protocol;
@@ -12,9 +12,10 @@ pub use chat::{
     sanitize_chat_text,
 };
 pub use protocol::{
-    NOTE_FRIEND_ALPN, P2pError, P2pResult, PeerInfo, PermissionTier, RoomDocKind, RoomTicket,
-    SyncFrame, TICKET_PREFIX, compute_auth_tag, derive_passcode_key, sanitize_display_name,
-    verify_auth_tag,
+    ASSET_UNI_STREAM_TAG, AssetTransfer, JoinApprovalMode, MAX_ASSET_BLOB_BYTES, NOTE_FRIEND_ALPN,
+    P2pError, P2pResult, PeerInfo, PendingJoinRequest, PermissionTier, RoomDocKind, RoomTicket,
+    SyncFrame, TICKET_PREFIX, compute_auth_tag, derive_passcode_key, is_safe_asset_name,
+    random_bytes_32, sanitize_display_name, verify_auth_tag,
 };
 pub use session::{
     HostRoomConfig, InitialSyncState, JoinRoomConfig, NetworkProfile, NoteFriendSession, RoomEvent,
@@ -31,7 +32,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn room_ticket_roundtrips_and_hmac_psk_verifies_strictly() {
+    fn room_ticket_roundtrips_and_pbkdf2_hmac_psk_verifies_strictly() {
         let secret = SecretKey::generate();
         let addr = iroh::EndpointAddr::new(secret.public());
         let salt = [7u8; 16];
@@ -50,6 +51,8 @@ mod tests {
         assert_eq!(decoded, ticket);
 
         let key = derive_passcode_key("study-2026", &salt);
+        let key_again = derive_passcode_key("study-2026", &salt);
+        assert_eq!(key, key_again);
         let wrong_key = derive_passcode_key("wrong-pass", &salt);
         let nonce = [99u8; 32];
         let peer_bytes = *secret.public().as_bytes();
@@ -69,13 +72,11 @@ mod tests {
         assert_eq!(from, key.public());
         assert!(matches!(decoded, ChatPacket::Text { text, .. } if text == "Hello Note Friend!"));
 
-        // Tampering with signed payload must fail verification
         let mut tampered = bytes.to_vec();
         let last = tampered.len() - 1;
         tampered[last] ^= 0xFF;
         assert!(SignedChatEnvelope::verify_and_decode(&tampered).is_err());
 
-        // Rate limiter allows 5 messages / 3s and drops the 6th
         let mut rl = ChatRateLimiter::default();
         let t0 = Instant::now();
         for _ in 0..5 {
@@ -84,7 +85,6 @@ mod tests {
         assert!(!rl.allow("peerA", t0 + Duration::from_millis(500)));
         assert!(rl.allow("peerA", t0 + Duration::from_secs(4)));
 
-        // Ring buffer caps at MAX_CHAT_BUFFER_LEN (200)
         let mut ring = ChatRingBuffer::default();
         for i in 0..250u64 {
             ring.push(ChatMessage {
@@ -101,7 +101,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn iroh_loopback_host_join_auth_permissions_crdt_gossip_mute_and_kick() {
+    async fn iroh_loopback_auth_approval_lock_uni_asset_device_key_ban_and_gossip() {
+        let host_key = random_bytes_32();
+        let bob_key = random_bytes_32();
+        let carol_key = random_bytes_32();
+
         let provider: SnapshotProvider = Arc::new(|| InitialSyncState {
             room_title: "Calculus Study".to_string(),
             crdt_snapshot: b"initial-loro-snapshot".to_vec(),
@@ -114,7 +118,9 @@ mod tests {
             room_title: "Calculus Study".to_string(),
             display_name: "HostAlice".to_string(),
             passcode: Some("secret42".to_string()),
-            default_join_role: PermissionTier::Contribute,
+            default_join_role: PermissionTier::CoEditor,
+            approval_mode: JoinApprovalMode::RequireApproval,
+            device_secret_key: Some(host_key),
             network: NetworkProfile::LoopbackOnly,
             snapshot_provider: provider,
         })
@@ -126,6 +132,7 @@ mod tests {
             ticket: host.ticket.clone(),
             display_name: "Intruder".to_string(),
             passcode: Some("wrong".to_string()),
+            device_secret_key: Some(carol_key),
             network: NetworkProfile::LoopbackOnly,
         })
         .await;
@@ -135,15 +142,62 @@ mod tests {
             Ok(_) => panic!("expected JoinRejected, got Ok"),
         }
 
-        // 2) Legitimate Joiner connects with correct passcode & receives initial CRDT snapshot + PDF
-        let (joiner, mut joiner_rx) = NoteFriendSession::join(JoinRoomConfig {
-            ticket: host.ticket.clone(),
-            display_name: "Bob".to_string(),
-            passcode: Some("secret42".to_string()),
-            network: NetworkProfile::LoopbackOnly,
-        })
-        .await
-        .expect("bob join");
+        // 2) Host Approval Gate: Carol knocks -> Host declines -> JoinRejected!
+        let ticket_for_carol = host.ticket.clone();
+        let carol_task = tokio::spawn(async move {
+            NoteFriendSession::join(JoinRoomConfig {
+                ticket: ticket_for_carol,
+                display_name: "Carol".to_string(),
+                passcode: Some("secret42".to_string()),
+                device_secret_key: Some(carol_key),
+                network: NetworkProfile::LoopbackOnly,
+            })
+            .await
+        });
+
+        let carol_peer_id = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), host_rx.recv())
+                .await
+                .expect("wait pending carol")
+                .expect("event");
+            if let RoomEvent::PendingJoinsChanged { pending } = ev
+                && let Some(req) = pending.first()
+            {
+                break req.peer_id.clone();
+            }
+        };
+        host.respond_join_request(&carol_peer_id, false)
+            .expect("decline carol");
+        let carol_res = carol_task.await.expect("carol task");
+        assert!(matches!(carol_res, Err(P2pError::JoinRejected(_))));
+
+        // 3) Host Approval Gate: Bob knocks -> Host approves -> Bob enters!
+        let ticket_for_bob = host.ticket.clone();
+        let bob_task = tokio::spawn(async move {
+            NoteFriendSession::join(JoinRoomConfig {
+                ticket: ticket_for_bob,
+                display_name: "Bob".to_string(),
+                passcode: Some("secret42".to_string()),
+                device_secret_key: Some(bob_key),
+                network: NetworkProfile::LoopbackOnly,
+            })
+            .await
+        });
+
+        let bob_pending_id = loop {
+            let ev = tokio::time::timeout(Duration::from_secs(5), host_rx.recv())
+                .await
+                .expect("wait pending bob")
+                .expect("event");
+            if let RoomEvent::PendingJoinsChanged { pending } = ev
+                && let Some(req) = pending.first()
+            {
+                break req.peer_id.clone();
+            }
+        };
+        host.respond_join_request(&bob_pending_id, true)
+            .expect("approve bob");
+        let (joiner, mut joiner_rx) = bob_task.await.expect("bob task").expect("bob join");
 
         let joined_ev = tokio::time::timeout(Duration::from_secs(5), joiner_rx.recv())
             .await
@@ -156,32 +210,57 @@ mod tests {
                 embedded_pdf,
                 ..
             } => {
-                assert_eq!(assigned_role, PermissionTier::Contribute);
+                assert_eq!(assigned_role, PermissionTier::CoEditor);
                 assert_eq!(initial_crdt_snapshot, b"initial-loro-snapshot");
                 assert!(embedded_pdf.is_some());
             }
             other => panic!("expected Joined, got {other:?}"),
         }
 
-        // 3) Joiner sends CRDT update -> Host receives it
+        // 4) Lock Room blocks new joiners immediately (even with valid passcode!)
+        host.set_room_locked(true).expect("lock room");
+        let locked_join = NoteFriendSession::join(JoinRoomConfig {
+            ticket: host.ticket.clone(),
+            display_name: "LateCarol".to_string(),
+            passcode: Some("secret42".to_string()),
+            device_secret_key: Some(carol_key),
+            network: NetworkProfile::LoopbackOnly,
+        })
+        .await;
+        assert!(matches!(locked_join, Err(P2pError::JoinRejected(_))));
+        host.set_room_locked(false).expect("unlock room");
+
+        // 5) Dedicated QUIC Uni-stream AssetBlob + Bi-stream CRDT update both arrive cleanly!
+        joiner
+            .send_asset_blob("photo_test.png".into(), vec![0x89, 0x50, 0x4E, 0x47, 1, 2, 3])
+            .expect("send asset uni");
         joiner
             .send_crdt_update(b"bob-stroke-delta".to_vec())
             .expect("bob send update");
         let mut host_got_delta = false;
+        let mut host_got_asset = false;
         let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
+        while Instant::now() < deadline && !(host_got_delta && host_got_asset) {
             if let Ok(Some(ev)) =
-                tokio::time::timeout(Duration::from_millis(500), host_rx.recv()).await
-                && let RoomEvent::RemoteCrdtUpdate { bytes, .. } = ev
-                && bytes == b"bob-stroke-delta"
+                tokio::time::timeout(Duration::from_millis(400), host_rx.recv()).await
             {
-                host_got_delta = true;
-                break;
+                match ev {
+                    RoomEvent::RemoteCrdtUpdate { bytes, .. } if bytes == b"bob-stroke-delta" => {
+                        host_got_delta = true;
+                    }
+                    RoomEvent::RemoteAssetBlob { name, bytes }
+                        if name == "photo_test.png" && bytes.len() == 7 =>
+                    {
+                        host_got_asset = true;
+                    }
+                    _ => {}
+                }
             }
         }
         assert!(host_got_delta, "host should receive Bob's CRDT delta");
+        assert!(host_got_asset, "host should receive Bob's uni-stream asset");
 
-        // 4) Host demotes Bob to ViewOnly -> Bob cannot send edits
+        // 6) Host demotes Bob to ViewOnly -> Bob cannot send edits
         host.set_peer_role(&joiner.my_peer_id, PermissionTier::ViewOnly)
             .expect("set view only");
         let role_deadline = Instant::now() + Duration::from_secs(5);
@@ -194,7 +273,7 @@ mod tests {
             Err(P2pError::PermissionDenied(_))
         ));
 
-        // 5) Signed iroh-gossip Room Chat: Host sends -> Bob receives!
+        // 7) Signed iroh-gossip Room Chat: Host sends -> Bob receives!
         tokio::time::sleep(Duration::from_millis(150)).await;
         host.send_chat("Welcome to Calculus!").await.expect("host chat");
         let mut bob_got_chat = false;
@@ -211,7 +290,7 @@ mod tests {
         }
         assert!(bob_got_chat, "Bob should receive Host's signed gossip chat");
 
-        // 6) Host mutes Bob -> Bob cannot send chat
+        // 8) Host mutes Bob -> Bob cannot send chat
         host.set_peer_muted(&joiner.my_peer_id, true)
             .await
             .expect("mute bob");
@@ -225,7 +304,7 @@ mod tests {
             Err(P2pError::PermissionDenied(_))
         ));
 
-        // 7) Host kicks Bob -> Bob receives Disconnected and cannot rejoin!
+        // 9) Host kicks Bob -> Bob receives Disconnected AND cannot rejoin with the same persistent device key!
         host.kick_peer(&joiner.my_peer_id, "Removed for testing")
             .await
             .expect("kick bob");
@@ -242,8 +321,21 @@ mod tests {
             }
         }
         assert!(bob_kicked, "Bob should receive Kicked disconnect event");
-
         joiner.shutdown().await;
+
+        let bob_rejoin = NoteFriendSession::join(JoinRoomConfig {
+            ticket: host.ticket.clone(),
+            display_name: "BobReturning".to_string(),
+            passcode: Some("secret42".to_string()),
+            device_secret_key: Some(bob_key),
+            network: NetworkProfile::LoopbackOnly,
+        })
+        .await;
+        assert!(
+            matches!(bob_rejoin, Err(P2pError::JoinRejected(_))),
+            "kicked peer with persistent device key must stay banned on rejoin"
+        );
+
         host.shutdown().await;
     }
 }

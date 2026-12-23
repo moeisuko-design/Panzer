@@ -1,7 +1,10 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use app_core::{Rect2D, StrokePoint};
-use loro::{ExportMode, LoroDoc, LoroMap, LoroMapValue, LoroValue, UpdateOptions, VersionVector};
+use loro::{
+    Container, ExportMode, LoroDoc, LoroMap, LoroMapValue, LoroValue, UpdateOptions,
+    ValueOrContainer, VersionVector,
+};
 use thiserror::Error;
 
 use crate::schema::{
@@ -518,6 +521,23 @@ impl WorkCrdt {
         self.doc.commit();
     }
 
+    /// O(1) single-object materialization directly from Loro so Undo/Redo on an edited card
+    /// reflects concurrent peer edits merged into `LoroDoc` without rebuilding the full board.
+    pub fn materialize_object(&self, id: &str) -> Option<WorkObject> {
+        let objects = self.doc.get_map("objects");
+        match objects.get(id)? {
+            ValueOrContainer::Container(Container::Map(om)) => {
+                let val = om.get_deep_value();
+                if let LoroValue::Map(m) = &val {
+                    read_work_object(id, m)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
     pub fn materialize(&self, next_id_hint: u64) -> WorkDocument {
         let root = self.doc.get_deep_value();
         let meta_map = get_child_map(&root, "meta");
@@ -844,6 +864,13 @@ fn write_work_object_diff(objects_map: &LoroMap, prev: Option<&WorkObject>, next
             }
 
             if let Ok(hdr_map) = om.ensure_mergeable_map("headers") {
+                if let Some(oh) = old_headers
+                    && oh.len() > headers.len()
+                {
+                    for ci in headers.len()..oh.len() {
+                        let _ = hdr_map.delete(&ci.to_string());
+                    }
+                }
                 for (ci, h) in headers.iter().enumerate() {
                     let unchanged = old_headers
                         .and_then(|oh| oh.get(ci))
@@ -855,6 +882,19 @@ fn write_work_object_diff(objects_map: &LoroMap, prev: Option<&WorkObject>, next
             }
 
             if let Ok(cell_map) = om.ensure_mergeable_map("cells") {
+                if let Some(or) = old_rows {
+                    let old_col_max = old_headers
+                        .map_or(0, |oh| oh.len())
+                        .max(or.iter().map(Vec::len).max().unwrap_or(0));
+                    for ri in 0..or.len() {
+                        let new_row_len = rows.get(ri).map_or(0, Vec::len);
+                        for ci in 0..old_col_max {
+                            if ri >= rows.len() || ci >= new_row_len {
+                                let _ = cell_map.delete(&format!("{ri}:{ci}"));
+                            }
+                        }
+                    }
+                }
                 for (ri, row) in rows.iter().enumerate() {
                     for (ci, val) in row.iter().enumerate() {
                         let unchanged = old_rows

@@ -975,4 +975,180 @@ mod tests {
         assert_eq!(engine.doc.objects.len(), 2);
         assert_eq!(engine.doc.connectors.len(), 1);
     }
+
+    #[test]
+    fn undo_on_shared_checklist_preserves_concurrent_peer_item_in_doc() {
+        let mut peer_a = WorkEngine::new(WorkDocument::new("Shared Checklist"));
+        let card_id = peer_a.add_object(
+            Rect2D {
+                x: 0.0,
+                y: 0.0,
+                width: 240.0,
+                height: 180.0,
+            },
+            WorkObjectKind::Checklist {
+                title: "Tasks".into(),
+                items: vec![
+                    ChecklistItem {
+                        id: "item-1".into(),
+                        text: "Task 1".into(),
+                        checked: false,
+                    },
+                    ChecklistItem {
+                        id: "item-2".into(),
+                        text: "Task 2".into(),
+                        checked: false,
+                    },
+                ],
+            },
+        );
+
+        let snap = peer_a.export_crdt_snapshot().expect("snapshot");
+        let mut peer_b = WorkEngine::from_crdt_snapshot(&snap).expect("peer b");
+
+        // Peer A toggles item-1
+        assert!(peer_a.toggle_checklist_item(&card_id, "item-1"));
+
+        // Peer B concurrently adds item-3 and sends delta to Peer A
+        let vv_b = peer_b.version_vector_bytes();
+        peer_b.update_object_kind(
+            &card_id,
+            WorkObjectKind::Checklist {
+                title: "Tasks".into(),
+                items: vec![
+                    ChecklistItem {
+                        id: "item-1".into(),
+                        text: "Task 1".into(),
+                        checked: false,
+                    },
+                    ChecklistItem {
+                        id: "item-2".into(),
+                        text: "Task 2".into(),
+                        checked: false,
+                    },
+                    ChecklistItem {
+                        id: "item-3".into(),
+                        text: "Peer B Task 3".into(),
+                        checked: true,
+                    },
+                ],
+            },
+        );
+        let delta_b = peer_b.export_crdt_updates_since(&vv_b).expect("delta b");
+        peer_a.apply_remote_crdt_bytes(&delta_b).expect("merge b");
+
+        // Peer A presses Undo -> item-1 reverts to false, AND Peer B's item-3 MUST remain in `peer_a.doc`!
+        assert!(peer_a.undo());
+        let WorkObjectKind::Checklist { items, .. } = &peer_a.doc.objects[&card_id].kind else {
+            panic!("expected checklist");
+        };
+        let item1 = items.iter().find(|i| i.id == "item-1").expect("item-1");
+        let item3 = items
+            .iter()
+            .find(|i| i.id == "item-3")
+            .expect("Peer B's item-3 must not vanish on local Undo");
+        assert!(!item1.checked);
+        assert!(item3.checked);
+    }
+
+    #[test]
+    fn table_crdt_shrink_and_regrow_does_not_resurrect_ghost_cells() {
+        let mut engine = WorkEngine::new(WorkDocument::new("Table Test"));
+        let id = engine.add_object(
+            Rect2D {
+                x: 0.0,
+                y: 0.0,
+                width: 320.0,
+                height: 200.0,
+            },
+            WorkObjectKind::Table {
+                title: "Scores".into(),
+                headers: vec!["A".into(), "B".into(), "GhostCol".into()],
+                rows: vec![
+                    vec!["1".into(), "2".into(), "SecretC".into()],
+                    vec!["GhostR1".into(), "GhostR2".into(), "GhostR3".into()],
+                ],
+            },
+        );
+
+        // Shrink to 2 cols x 1 row
+        assert!(engine.update_object_kind(
+            &id,
+            WorkObjectKind::Table {
+                title: "Scores".into(),
+                headers: vec!["A".into(), "B".into()],
+                rows: vec![vec!["1".into(), "2".into()]],
+            }
+        ));
+
+        // Re-grow to 3 cols x 2 rows with blank values -> old ghost text must NOT return!
+        assert!(engine.update_object_kind(
+            &id,
+            WorkObjectKind::Table {
+                title: "Scores".into(),
+                headers: vec!["A".into(), "B".into(), "NewCol".into()],
+                rows: vec![
+                    vec!["1".into(), "2".into(), String::new()],
+                    vec![String::new(), String::new(), String::new()],
+                ],
+            }
+        ));
+
+        let snap = engine.export_crdt_snapshot().expect("snapshot");
+        let reloaded = WorkEngine::from_crdt_snapshot(&snap).expect("reload");
+        let WorkObjectKind::Table { headers, rows, .. } = &reloaded.doc.objects[&id].kind else {
+            panic!("expected table");
+        };
+        assert_eq!(headers, &vec!["A", "B", "NewCol"]);
+        assert_eq!(rows[0][2], "");
+        assert_eq!(rows[1], vec!["", "", ""]);
+    }
+
+    #[test]
+    fn work_wire_same_direction_drag_toggles_off_and_supports_undo() {
+        let mut engine = WorkEngine::new(WorkDocument::new("Wire Toggle"));
+        let a = engine.add_object(
+            Rect2D {
+                x: 0.0,
+                y: 0.0,
+                width: 100.0,
+                height: 80.0,
+            },
+            WorkObjectKind::PostIt {
+                title: "A".into(),
+                body: String::new(),
+                color: "#18181b".into(),
+            },
+        );
+        let b = engine.add_object(
+            Rect2D {
+                x: 200.0,
+                y: 0.0,
+                width: 100.0,
+                height: 80.0,
+            },
+            WorkObjectKind::PostIt {
+                title: "B".into(),
+                body: String::new(),
+                color: "#18181b".into(),
+            },
+        );
+        let _ = (&a, &b);
+
+        // First drag A -> B creates wire
+        let (added, removed) = engine.connect_or_toggle_points(pt(50.0, 40.0), pt(250.0, 40.0));
+        assert_eq!(added.len(), 1);
+        assert!(removed.is_empty());
+        assert_eq!(engine.doc.connectors.len(), 1);
+
+        // Second drag A -> B (same direction) removes that wire!
+        let (added2, removed2) = engine.connect_or_toggle_points(pt(50.0, 40.0), pt(250.0, 40.0));
+        assert!(added2.is_empty());
+        assert_eq!(removed2.len(), 1);
+        assert!(engine.doc.connectors.is_empty());
+
+        // Undo restores the removed wire cleanly!
+        assert!(engine.undo());
+        assert_eq!(engine.doc.connectors.len(), 1);
+    }
 }

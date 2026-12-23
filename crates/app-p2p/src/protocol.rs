@@ -5,16 +5,22 @@ use iroh::endpoint::{RecvStream, SendStream};
 use iroh::{EndpointAddr, SecretKey};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
+use sha2::Sha256;
 use thiserror::Error;
 
 pub const NOTE_FRIEND_ALPN: &[u8] = b"/meitnerium/note-friend/1";
 pub const TICKET_PREFIX: &str = "mtroom1:";
+/// Stream-type preamble byte on dedicated QUIC unidirectional streams for binary media assets.
+pub const ASSET_UNI_STREAM_TAG: u8 = 0x02;
 /// Maximum control/snapshot frame size (32 MB — supports embedded PDFs and `.work` media).
 pub const MAX_SYNC_FRAME_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum incremental CRDT update size per packet (4 MB).
 pub const MAX_UPDATE_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum single embedded media asset size (20 MB).
+pub const MAX_ASSET_BLOB_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_DISPLAY_NAME_CHARS: usize = 40;
+/// PBKDF2-HMAC-SHA256 iteration count for room passcode key stretching.
+pub const PASSCODE_PBKDF2_ITERATIONS: u32 = 60_000;
 
 type HmacSha256 = Hmac<Sha256>;
 
@@ -54,17 +60,16 @@ impl RoomDocKind {
     }
 }
 
-/// Host-Authoritative permission tiers for Note Friend rooms (per SPEC).
+/// Host-Authoritative permission tiers for Note Friend rooms (`Read-Only` ↔ `Co-Editor` + `Host`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PermissionTier {
-    /// Can observe live CRDT updates and read chat; cannot push document mutations.
+    /// Read-only live view + chat; cannot push document mutations.
     ViewOnly,
-    /// Can add/edit their own strokes/cards, but Host blocks deletion of other peers' entities.
-    Contribute,
-    /// Full collaborative editing (still cannot kick/mute/change roles).
+    /// Full collaborative editing (cannot mute/kick/change roles or room lock).
+    #[serde(alias = "contribute")]
     CoEditor,
-    /// Room owner with full authority (permission management, Mute, Kick, close room).
+    /// Room owner with full authority (permission management, Lock/Approval, Mute, Kick, close room).
     Host,
 }
 
@@ -86,12 +91,38 @@ impl PermissionTier {
     }
 }
 
+/// Controls whether authenticated peers enter the room immediately or wait for Host approval.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum JoinApprovalMode {
+    /// Any peer with the valid ticket (and passcode, if set) joins immediately.
+    #[default]
+    Open,
+    /// Peers wait in a knock queue until the Host explicitly clicks Approve or Deny.
+    RequireApproval,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingJoinRequest {
+    pub peer_id: String,
+    pub display_name: String,
+    pub requested_at_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerInfo {
     pub peer_id: String,
     pub display_name: String,
     pub role: PermissionTier,
     pub muted: bool,
+}
+
+/// Binary asset payload sent over dedicated QUIC unidirectional streams (`open_uni`)
+/// so large media uploads never cause Head-of-Line blocking on live CRDT strokes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AssetTransfer {
+    pub name: String,
+    pub bytes: Vec<u8>,
 }
 
 /// Portable Room Ticket encoded as `mtroom1:<base64url(postcard)>`.
@@ -125,16 +156,29 @@ impl RoomTicket {
     }
 }
 
-/// Derives a 32-byte PSK key from a user passcode and room salt (`SHA256(passcode || salt)`).
+/// Derives a 32-byte PSK key from a user passcode and room salt using PBKDF2-HMAC-SHA256
+/// (`PASSCODE_PBKDF2_ITERATIONS` rounds) to resist brute-force guessing if a ticket leaks.
 pub fn derive_passcode_key(passcode: &str, salt: &[u8; 16]) -> [u8; 32] {
-    let mut hasher = Sha256::new();
-    hasher.update(b"meitnerium-psk-v1:");
-    hasher.update(passcode.as_bytes());
-    hasher.update(salt);
-    let digest = hasher.finalize();
-    let mut out = [0u8; 32];
-    out.copy_from_slice(&digest);
-    out
+    let base_mac =
+        <HmacSha256 as KeyInit>::new_from_slice(passcode.as_bytes()).expect("HMAC accepts any key");
+
+    let mut mac = base_mac.clone();
+    mac.update(b"meitnerium-psk-v2:");
+    mac.update(salt);
+    mac.update(&1u32.to_be_bytes());
+    let mut u = [0u8; 32];
+    u.copy_from_slice(&mac.finalize().into_bytes());
+
+    let mut acc = u;
+    for _ in 1..PASSCODE_PBKDF2_ITERATIONS {
+        let mut iter_mac = base_mac.clone();
+        iter_mac.update(&u);
+        u.copy_from_slice(&iter_mac.finalize().into_bytes());
+        for (a, b) in acc.iter_mut().zip(u.iter()) {
+            *a ^= *b;
+        }
+    }
+    acc
 }
 
 /// Computes `HMAC-SHA256(key, nonce || peer_id_bytes)` for challenge-response authentication.
@@ -176,6 +220,10 @@ pub fn sanitize_display_name(raw: &str, fallback_peer_id: &str) -> String {
     }
 }
 
+pub fn is_safe_asset_name(name: &str) -> bool {
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains("..")
+}
+
 pub fn random_bytes_32() -> [u8; 32] {
     SecretKey::generate().to_bytes()
 }
@@ -193,6 +241,7 @@ pub fn random_u64() -> u64 {
 }
 
 /// Frames exchanged on the Host-Authoritative Star Topology QUIC bi-directional control/sync stream.
+/// Large media assets are sent separately on dedicated QUIC unidirectional streams (`AssetTransfer`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SyncFrame {
     /// Step 1 (Host -> Joiner): fresh challenge nonce for optional PSK HMAC auth.
@@ -207,6 +256,8 @@ pub enum SyncFrame {
         display_name: String,
         auth_tag: Option<[u8; 32]>,
     },
+    /// Step 2.5 (Host -> Joiner): authentication passed; waiting for Host approval.
+    JoinPending,
     /// Step 3a (Host -> Joiner): accepted with full initial Loro snapshot & embedded binary assets.
     JoinAccepted {
         assigned_role: PermissionTier,
@@ -217,7 +268,7 @@ pub enum SyncFrame {
         work_assets: Vec<(String, Vec<u8>)>,
         peers: Vec<PeerInfo>,
     },
-    /// Step 3b (Host -> Joiner): rejected (bad passcode, kicked/banned, or room closed).
+    /// Step 3b (Host -> Joiner): rejected (bad passcode, locked room, declined, or kicked/banned).
     JoinRejected {
         reason: String,
     },
@@ -225,15 +276,14 @@ pub enum SyncFrame {
     CrdtUpdate {
         bytes: Vec<u8>,
     },
-    /// Full authoritative `loro` CRDT snapshot pushed by Host (e.g., rollback after rejected griefing).
+    /// Encoded `loro` `VersionVector` exchanged periodically to guarantee zero missed deltas.
+    VersionVector {
+        vv: Vec<u8>,
+    },
+    /// Full authoritative `loro` CRDT snapshot pushed by Host.
     AuthoritativeSnapshot {
         bytes: Vec<u8>,
         notice: Option<String>,
-    },
-    /// Embedded binary media asset for `.work` (photos / `.note` snapshots).
-    AssetBlob {
-        name: String,
-        bytes: Vec<u8>,
     },
     /// Authoritative peer list + roles + mute states broadcast by Host.
     PeerRoster {

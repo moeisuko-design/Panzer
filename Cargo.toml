@@ -1,0 +1,62 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/app-core",
+    "crates/app-p2p",
+    "crates/app-chess",
+    "crates/app-browser",
+    "crates/app-note-work",
+    "crates/app-calc",
+    "crates/app-ai",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["Meitnerium"]
+license = "MIT"
+
+[workspace.dependencies]
+app-core = { path = "crates/app-core" }
+app-p2p = { path = "crates/app-p2p" }
+app-chess = { path = "crates/app-chess" }
+app-browser = { path = "crates/app-browser" }
+app-note-work = { path = "crates/app-note-work" }
+app-calc = { path = "crates/app-calc" }
+app-ai = { path = "crates/app-ai" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+rusqlite = { version = "0.32", features = ["bundled"] }
+tauri = { version = "2", features = ["unstable"] }
+tauri-build = { version = "2", features = [] }
+url = "2"
+adblock = { version = "0.13", default-features = false, features = ["embedded-domain-resolver", "full-regex-handling"] }
+arc-swap = "1"
+scraper = "0.29"
+rust_decimal = { version = "1", features = ["maths", "serde-with-str"] }
+rstar = "0.12"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+pdfium-render = { version = "0.8", default-features = false, features = ["pdfium_latest", "thread_safe"] }
+png = "0.18"
+flate2 = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "system-proxy", "json"] }
+rfd = { version = "0.15", default-features = false }
+loro = "1.21"
+iroh = { version = "1.7", default-features = false, features = ["tls-ring", "portmapper"] }
+iroh-gossip = { version = "0.103", default-features = false, features = ["net"] }
+postcard = { version = "1.2", features = ["use-std"] }
+hmac = "0.13"
+sha2 = "0.11"
+base64 = "0.22"
+bytes = "1"
+futures-lite = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "io-util"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+opt-level = "s"
+strip = true

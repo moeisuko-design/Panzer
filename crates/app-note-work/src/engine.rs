@@ -501,6 +501,7 @@ enum WorkUndoOp {
     },
     AddConnector(WorkConnector),
     AddConnectors(Vec<WorkConnector>),
+    RemoveConnectors(Vec<WorkConnector>),
     AddStroke(InkStroke),
     EraseInkAndConnectors {
         strokes: Vec<InkStroke>,
@@ -938,6 +939,80 @@ impl WorkEngine {
         self.delete_objects(&ids)
     }
 
+    /// Deletes specific connectors (wires) by ID with full Undo/Redo & CRDT sync.
+    pub fn delete_connectors(&mut self, ids: &[EntityId]) -> Vec<EntityId> {
+        let mut removed_conns = Vec::new();
+        let mut removed_ids = Vec::new();
+        let mut spatial_keys = Vec::new();
+        for id in ids {
+            if let Some(conn) = self.doc.connectors.remove(id) {
+                spatial_keys.push((EntityKind::Connector, id.clone()));
+                removed_ids.push(id.clone());
+                removed_conns.push(conn);
+            }
+        }
+        if removed_conns.is_empty() {
+            return Vec::new();
+        }
+        self.spatial.remove_batch(&spatial_keys);
+        self.doc.touch();
+        self.crdt
+            .remove_connectors(&removed_ids, self.doc.updated_at_ms);
+        self.push_undo(WorkUndoOp::RemoveConnectors(removed_conns));
+        self.dirty = true;
+        removed_ids
+    }
+
+    /// Connects two objects at `(from, to)`, OR if a wire in the same direction (`a -> b`)
+    /// already exists, removes (toggles off) that wire! Returns `(added, removed_ids)`.
+    pub fn connect_or_toggle_points(
+        &mut self,
+        from: Point2D,
+        to: Point2D,
+    ) -> (Vec<WorkConnector>, Vec<EntityId>) {
+        let src = self.spatial.hit_test_point(
+            WORK_BOARD_PAGE_ID,
+            from,
+            4.0,
+            Some(EntityKind::WorkObject),
+        );
+        let dst = self.spatial.hit_test_point(
+            WORK_BOARD_PAGE_ID,
+            to,
+            4.0,
+            Some(EntityKind::WorkObject),
+        );
+        let (Some(a), Some(b)) = (src, dst) else {
+            return (Vec::new(), Vec::new());
+        };
+        if a.id == b.id {
+            return (Vec::new(), Vec::new());
+        }
+        if let Some(existing_id) = self
+            .doc
+            .connectors
+            .values()
+            .find(|c| c.from_object_id == a.id && c.to_object_id == b.id)
+            .map(|c| c.id.clone())
+        {
+            let removed = self.delete_connectors(&[existing_id]);
+            return (Vec::new(), removed);
+        }
+        if let Some(conn_id) = self.doc.connect_objects(&a.id, &b.id, "")
+            && let Some(conn) = self.doc.connectors.get(&conn_id).cloned()
+        {
+            if let Some((pa, pb)) = self.doc.connector_endpoints(&conn) {
+                self.spatial.upsert_connector(&conn, pa, pb);
+            }
+            self.crdt
+                .upsert_connectors(std::iter::once(&conn), self.doc.updated_at_ms);
+            self.push_undo(WorkUndoOp::AddConnector(conn.clone()));
+            self.dirty = true;
+            return (vec![conn], Vec::new());
+        }
+        (Vec::new(), Vec::new())
+    }
+
     pub fn add_stroke(&mut self, mut stroke: InkStroke) -> EntityId {
         let id = self.doc.alloc_id();
         stroke.id = id.clone();
@@ -1065,35 +1140,7 @@ impl WorkEngine {
                 self.dirty = true;
             }
             CoreCommand::ConnectObjects { from, to } => {
-                let src = self.spatial.hit_test_point(
-                    WORK_BOARD_PAGE_ID,
-                    from,
-                    4.0,
-                    Some(EntityKind::WorkObject),
-                );
-                let dst = self.spatial.hit_test_point(
-                    WORK_BOARD_PAGE_ID,
-                    to,
-                    4.0,
-                    Some(EntityKind::WorkObject),
-                );
-                if let (Some(a), Some(b)) = (src, dst)
-                    && !self
-                        .doc
-                        .connectors
-                        .values()
-                        .any(|c| c.from_object_id == a.id && c.to_object_id == b.id)
-                    && let Some(conn_id) = self.doc.connect_objects(&a.id, &b.id, "")
-                    && let Some(conn) = self.doc.connectors.get(&conn_id).cloned()
-                {
-                    if let Some((pa, pb)) = self.doc.connector_endpoints(&conn) {
-                        self.spatial.upsert_connector(&conn, pa, pb);
-                    }
-                    self.crdt
-                        .upsert_connectors(std::iter::once(&conn), self.doc.updated_at_ms);
-                    self.push_undo(WorkUndoOp::AddConnector(conn));
-                    self.dirty = true;
-                }
+                let _ = self.connect_or_toggle_points(from, to);
             }
             // Per SPEC app.md: Work Eraser ONLY deletes vector ink & connectors,
             // NEVER large board objects like Folders or Post-its!
@@ -1134,15 +1181,21 @@ impl WorkEngine {
                 );
             }
             WorkUndoOp::UpdateObject { id, before, after } => {
-                self.doc.objects.insert(id.clone(), before.clone());
-                if before.visible {
-                    self.spatial.upsert_work_object(before);
+                // Apply fine-grained diff to Loro first, then re-materialize so concurrent
+                // peer edits to other fields/items on this card stay intact in `self.doc`.
+                self.crdt
+                    .upsert_object_diff(Some(after), before, self.doc.updated_at_ms);
+                let merged = self
+                    .crdt
+                    .materialize_object(id)
+                    .unwrap_or_else(|| before.clone());
+                if merged.visible {
+                    self.spatial.upsert_work_object(&merged);
                 } else {
                     self.spatial.remove(EntityKind::WorkObject, id);
                 }
+                self.doc.objects.insert(id.clone(), merged);
                 self.reindex_connectors_for(std::slice::from_ref(id));
-                self.crdt
-                    .upsert_object_diff(Some(after), before, self.doc.updated_at_ms);
             }
             WorkUndoOp::DeleteObjects {
                 objects,
@@ -1185,6 +1238,18 @@ impl WorkEngine {
                 }
                 self.spatial.remove_batch(&keys);
                 self.crdt.remove_connectors(&ids, self.doc.updated_at_ms);
+            }
+            WorkUndoOp::RemoveConnectors(conns) => {
+                let mut conn_entries = Vec::with_capacity(conns.len());
+                for conn in conns {
+                    if let Some((a, b)) = self.doc.connector_endpoints(conn) {
+                        conn_entries.push((conn, a, b));
+                    }
+                    self.doc.connectors.insert(conn.id.clone(), conn.clone());
+                }
+                self.spatial.upsert_connectors_batch(conn_entries);
+                self.crdt
+                    .upsert_connectors(conns.iter(), self.doc.updated_at_ms);
             }
             WorkUndoOp::AddStroke(stroke) => {
                 self.doc.strokes.remove(&stroke.id);
@@ -1246,15 +1311,19 @@ impl WorkEngine {
                     .upsert_object_diff(None, obj, self.doc.updated_at_ms);
             }
             WorkUndoOp::UpdateObject { id, before, after } => {
-                self.doc.objects.insert(id.clone(), after.clone());
-                if after.visible {
-                    self.spatial.upsert_work_object(after);
+                self.crdt
+                    .upsert_object_diff(Some(before), after, self.doc.updated_at_ms);
+                let merged = self
+                    .crdt
+                    .materialize_object(id)
+                    .unwrap_or_else(|| after.clone());
+                if merged.visible {
+                    self.spatial.upsert_work_object(&merged);
                 } else {
                     self.spatial.remove(EntityKind::WorkObject, id);
                 }
+                self.doc.objects.insert(id.clone(), merged);
                 self.reindex_connectors_for(std::slice::from_ref(id));
-                self.crdt
-                    .upsert_object_diff(Some(before), after, self.doc.updated_at_ms);
             }
             WorkUndoOp::DeleteObjects {
                 objects,
@@ -1301,6 +1370,17 @@ impl WorkEngine {
                 self.spatial.upsert_connectors_batch(conn_entries);
                 self.crdt
                     .upsert_connectors(conns.iter(), self.doc.updated_at_ms);
+            }
+            WorkUndoOp::RemoveConnectors(conns) => {
+                let mut keys = Vec::with_capacity(conns.len());
+                let mut ids = Vec::with_capacity(conns.len());
+                for conn in conns {
+                    self.doc.connectors.remove(&conn.id);
+                    keys.push((EntityKind::Connector, conn.id.clone()));
+                    ids.push(conn.id.clone());
+                }
+                self.spatial.remove_batch(&keys);
+                self.crdt.remove_connectors(&ids, self.doc.updated_at_ms);
             }
             WorkUndoOp::AddStroke(stroke) => {
                 self.spatial.upsert_stroke(stroke);

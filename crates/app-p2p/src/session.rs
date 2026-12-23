@@ -7,19 +7,28 @@ use iroh::address_lookup::memory::MemoryLookup;
 use iroh::endpoint::{Connection, presets};
 use iroh::protocol::{AcceptError, ProtocolHandler, Router};
 use iroh::{Endpoint, EndpointId, RelayMode, SecretKey};
-use iroh_gossip::{ALPN as GOSSIP_ALPN, Event as GossipEvent, Gossip, GossipReceiver, GossipSender, TopicId};
-use tokio::sync::mpsc;
+use iroh_gossip::{
+    ALPN as GOSSIP_ALPN, Event as GossipEvent, Gossip, GossipReceiver, GossipSender, TopicId,
+};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::chat::{
     ChatMessage, ChatPacket, ChatRateLimiter, ChatRingBuffer, ModerationAction, SignedChatEnvelope,
     make_text_packet, sanitize_chat_text, unix_now_ms,
 };
 use crate::protocol::{
+    ASSET_UNI_STREAM_TAG, AssetTransfer, JoinApprovalMode, MAX_ASSET_BLOB_BYTES,
     MAX_SYNC_FRAME_BYTES, MAX_UPDATE_FRAME_BYTES, NOTE_FRIEND_ALPN, P2pError, P2pResult, PeerInfo,
-    PermissionTier, RoomDocKind, RoomTicket, SyncFrame, compute_auth_tag, derive_passcode_key,
-    random_bytes_16, random_bytes_32, random_u64, read_frame, sanitize_display_name,
-    verify_auth_tag, write_frame,
+    PendingJoinRequest, PermissionTier, RoomDocKind, RoomTicket, SyncFrame, compute_auth_tag,
+    derive_passcode_key, is_safe_asset_name, random_bytes_16, random_bytes_32, random_u64,
+    read_frame, sanitize_display_name, verify_auth_tag, write_frame,
 };
+
+const HOST_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const HOST_APPROVAL_TIMEOUT: Duration = Duration::from_secs(60);
+const JOINER_CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+const JOINER_APPROVAL_WAIT_TIMEOUT: Duration = Duration::from_secs(65);
+const BAD_PASSCODE_DELAY: Duration = Duration::from_millis(500);
 
 /// Selects real-world internet connectivity (`Default` with N0 relays & hole-punching)
 /// or fast offline loopback (`LoopbackOnly`) for automated tests.
@@ -47,6 +56,8 @@ pub struct HostRoomConfig {
     pub display_name: String,
     pub passcode: Option<String>,
     pub default_join_role: PermissionTier,
+    pub approval_mode: JoinApprovalMode,
+    pub device_secret_key: Option<[u8; 32]>,
     pub network: NetworkProfile,
     pub snapshot_provider: SnapshotProvider,
 }
@@ -56,6 +67,7 @@ pub struct JoinRoomConfig {
     pub ticket: String,
     pub display_name: String,
     pub passcode: Option<String>,
+    pub device_secret_key: Option<[u8; 32]>,
     pub network: NetworkProfile,
 }
 
@@ -77,12 +89,17 @@ pub enum RoomEvent {
         from_role: PermissionTier,
         bytes: Vec<u8>,
     },
-    /// Authoritative full `loro` CRDT snapshot sent by Host (e.g. rollback after rejected grief).
+    /// Peer advertised its `loro` `VersionVector` for anti-entropy delta reconciliation.
+    PeerVersionVector {
+        from_peer_id: String,
+        vv: Vec<u8>,
+    },
+    /// Authoritative full `loro` CRDT snapshot sent by Host.
     AuthoritativeSnapshot {
         bytes: Vec<u8>,
         notice: Option<String>,
     },
-    /// Remote `.work` embedded binary asset (photo / `.note` snapshot).
+    /// Remote `.work` embedded binary asset received over a dedicated QUIC uni-stream.
     RemoteAssetBlob {
         name: String,
         bytes: Vec<u8>,
@@ -92,6 +109,10 @@ pub enum RoomEvent {
         peers: Vec<PeerInfo>,
         my_role: PermissionTier,
         am_muted: bool,
+    },
+    /// Host-only: pending join approval queue updated.
+    PendingJoinsChanged {
+        pending: Vec<PendingJoinRequest>,
     },
     /// Verified `iroh-gossip` Room Chat message (or local system notice).
     ChatReceived(ChatMessage),
@@ -103,8 +124,13 @@ pub enum RoomEvent {
 
 struct ConnectedPeer {
     info: PeerInfo,
-    tx: mpsc::Sender<SyncFrame>,
+    tx: mpsc::UnboundedSender<SyncFrame>,
     conn: Connection,
+}
+
+struct PendingJoinEntry {
+    info: PendingJoinRequest,
+    responder: oneshot::Sender<bool>,
 }
 
 struct HostSharedState {
@@ -114,8 +140,11 @@ struct HostSharedState {
     host_display_name: String,
     passcode_key: Option<[u8; 32]>,
     default_join_role: PermissionTier,
+    approval_mode: JoinApprovalMode,
+    room_locked: bool,
     snapshot_provider: SnapshotProvider,
     peers: HashMap<String, ConnectedPeer>,
+    pending_joins: HashMap<String, PendingJoinEntry>,
     muted_peers: HashSet<String>,
     kicked_peers: HashSet<String>,
     event_tx: mpsc::UnboundedSender<RoomEvent>,
@@ -136,13 +165,33 @@ impl HostSharedState {
         list
     }
 
+    fn pending_list(&self) -> Vec<PendingJoinRequest> {
+        let mut list: Vec<PendingJoinRequest> = self
+            .pending_joins
+            .values()
+            .map(|p| p.info.clone())
+            .collect();
+        list.sort_by(|a, b| {
+            a.requested_at_ms
+                .cmp(&b.requested_at_ms)
+                .then_with(|| a.peer_id.cmp(&b.peer_id))
+        });
+        list
+    }
+
+    fn notify_pending_changed(&self) {
+        let _ = self.event_tx.send(RoomEvent::PendingJoinsChanged {
+            pending: self.pending_list(),
+        });
+    }
+
     fn broadcast_roster(&self) {
         let peers = self.roster();
         let frame = SyncFrame::PeerRoster {
             peers: peers.clone(),
         };
         for peer in self.peers.values() {
-            let _ = peer.tx.try_send(frame.clone());
+            let _ = peer.tx.send(frame.clone());
         }
         let _ = self.event_tx.send(RoomEvent::PeersChanged {
             peers,
@@ -156,8 +205,16 @@ impl HostSharedState {
             if skip_peer_id.is_some_and(|s| s == pid) {
                 continue;
             }
-            let _ = peer.tx.try_send(frame.clone());
+            let _ = peer.tx.send(frame.clone());
         }
+    }
+
+    fn peer_connections_except(&self, skip_peer_id: Option<&str>) -> Vec<Connection> {
+        self.peers
+            .iter()
+            .filter(|(pid, _)| !skip_peer_id.is_some_and(|s| s == pid.as_str()))
+            .map(|(_, peer)| peer.conn.clone())
+            .collect()
     }
 }
 
@@ -182,6 +239,44 @@ impl ProtocolHandler for HostSyncHandler {
     }
 }
 
+async fn reject_and_close(
+    send: &mut iroh::endpoint::SendStream,
+    conn: &Connection,
+    reason: &str,
+    code: u32,
+    close_tag: &[u8],
+) {
+    let _ = write_frame(
+        send,
+        &SyncFrame::JoinRejected {
+            reason: reason.to_string(),
+        },
+        MAX_SYNC_FRAME_BYTES,
+    )
+    .await;
+    let _ = send.finish();
+    let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
+    conn.close(code.into(), close_tag);
+}
+
+fn spawn_send_asset_uni(conn: Connection, name: String, bytes: Vec<u8>) {
+    tokio::spawn(async move {
+        let Ok(mut uni) = conn.open_uni().await else {
+            return;
+        };
+        if uni.write_all(&[ASSET_UNI_STREAM_TAG]).await.is_err() {
+            return;
+        }
+        let payload = AssetTransfer { name, bytes };
+        if write_frame(&mut uni, &payload, MAX_SYNC_FRAME_BYTES)
+            .await
+            .is_ok()
+        {
+            let _ = uni.finish();
+        }
+    });
+}
+
 async fn handle_host_peer_connection(
     shared: Arc<Mutex<HostSharedState>>,
     conn: Connection,
@@ -190,105 +285,207 @@ async fn handle_host_peer_connection(
     let remote_id_bytes = *remote_endpoint.as_bytes();
     let peer_id = remote_endpoint.to_string();
 
-    let (mut send, mut recv) = conn
-        .accept_bi()
-        .await
-        .map_err(|e| P2pError::Transport(e.to_string()))?;
+    // Bounded 10s handshake window prevents half-open connection resource exhaustion.
+    let handshake = tokio::time::timeout(HOST_HANDSHAKE_TIMEOUT, async {
+        let (mut send, mut recv) = conn
+            .accept_bi()
+            .await
+            .map_err(|e| P2pError::Transport(e.to_string()))?;
 
-    // Read the 1-byte protocol version preamble written by Joiner to wake up the QUIC stream.
-    let mut proto_ver = [0u8; 1];
-    recv.read_exact(&mut proto_ver)
-        .await
-        .map_err(|e| P2pError::Transport(e.to_string()))?;
-    if proto_ver[0] != 1 {
-        let _ = write_frame(
+        let mut proto_ver = [0u8; 1];
+        recv.read_exact(&mut proto_ver)
+            .await
+            .map_err(|e| P2pError::Transport(e.to_string()))?;
+        if proto_ver[0] != 1 {
+            reject_and_close(
+                &mut send,
+                &conn,
+                "Unsupported Note Friend protocol version.",
+                1,
+                b"bad-version",
+            )
+            .await;
+            return Ok(None);
+        }
+
+        let (is_kicked, room_locked, requires_passcode, doc_kind, room_title) = {
+            let st = shared.lock().map_err(|_| P2pError::Closed)?;
+            (
+                st.kicked_peers.contains(&peer_id),
+                st.room_locked,
+                st.passcode_key.is_some(),
+                st.doc_kind,
+                st.room_title.clone(),
+            )
+        };
+
+        if is_kicked {
+            reject_and_close(
+                &mut send,
+                &conn,
+                "You were removed from this room by the host.",
+                1,
+                b"kicked",
+            )
+            .await;
+            return Ok(None);
+        }
+
+        if room_locked {
+            reject_and_close(
+                &mut send,
+                &conn,
+                "This room is currently locked by the host.",
+                3,
+                b"locked",
+            )
+            .await;
+            return Ok(None);
+        }
+
+        let nonce = random_bytes_32();
+        write_frame(
             &mut send,
-            &SyncFrame::JoinRejected {
-                reason: "Unsupported Note Friend protocol version.".to_string(),
+            &SyncFrame::Challenge {
+                nonce,
+                requires_passcode,
+                doc_kind,
+                room_title: room_title.clone(),
             },
             MAX_SYNC_FRAME_BYTES,
         )
-        .await;
-        let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
-        conn.close(1u32.into(), b"bad-version");
-        return Ok(());
-    }
+        .await?;
 
-    let (is_kicked, requires_passcode, doc_kind, room_title) = {
-        let st = shared.lock().map_err(|_| P2pError::Closed)?;
-        (
-            st.kicked_peers.contains(&peer_id),
-            st.passcode_key.is_some(),
-            st.doc_kind,
-            st.room_title.clone(),
-        )
-    };
+        let Some(SyncFrame::JoinRequest {
+            display_name,
+            auth_tag,
+        }) = read_frame::<SyncFrame>(&mut recv, 64 * 1024).await?
+        else {
+            return Err(P2pError::AuthFailed("expected JoinRequest".to_string()));
+        };
 
-    if is_kicked {
-        let _ = write_frame(
-            &mut send,
-            &SyncFrame::JoinRejected {
-                reason: "You were removed from this room by the host.".to_string(),
-            },
-            MAX_SYNC_FRAME_BYTES,
-        )
-        .await;
-        let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
-        conn.close(1u32.into(), b"kicked");
-        return Ok(());
-    }
+        let auth_ok = {
+            let st = shared.lock().map_err(|_| P2pError::Closed)?;
+            match st.passcode_key {
+                None => true,
+                Some(key) => auth_tag
+                    .as_ref()
+                    .is_some_and(|tag| verify_auth_tag(&key, &nonce, &remote_id_bytes, tag)),
+            }
+        };
 
-    let nonce = random_bytes_32();
-    write_frame(
-        &mut send,
-        &SyncFrame::Challenge {
-            nonce,
-            requires_passcode,
-            doc_kind,
-            room_title: room_title.clone(),
-        },
-        MAX_SYNC_FRAME_BYTES,
-    )
-    .await?;
+        if !auth_ok {
+            tokio::time::sleep(BAD_PASSCODE_DELAY).await;
+            reject_and_close(&mut send, &conn, "Invalid room passcode.", 2, b"bad-passcode").await;
+            return Ok(None);
+        }
 
-    let Some(SyncFrame::JoinRequest {
-        display_name,
-        auth_tag,
-    }) = read_frame::<SyncFrame>(&mut recv, 64 * 1024).await?
-    else {
-        return Err(P2pError::AuthFailed("expected JoinRequest".to_string()));
-    };
+        Ok(Some((send, recv, display_name)))
+    })
+    .await;
 
-    // Constant-time HMAC-SHA256 passcode verification
-    let auth_ok = {
-        let st = shared.lock().map_err(|_| P2pError::Closed)?;
-        match st.passcode_key {
-            None => true,
-            Some(key) => auth_tag
-                .as_ref()
-                .is_some_and(|tag| verify_auth_tag(&key, &nonce, &remote_id_bytes, tag)),
+    let (mut send, mut recv, display_name) = match handshake {
+        Ok(Ok(Some(v))) => v,
+        Ok(Ok(None)) => return Ok(()),
+        Ok(Err(e)) => {
+            conn.close(4u32.into(), b"handshake-err");
+            return Err(e);
+        }
+        Err(_) => {
+            conn.close(4u32.into(), b"handshake-timeout");
+            return Err(P2pError::Transport("host handshake timed out".to_string()));
         }
     };
 
-    if !auth_ok {
-        let _ = write_frame(
-            &mut send,
-            &SyncFrame::JoinRejected {
-                reason: "Invalid room passcode.".to_string(),
-            },
-            MAX_SYNC_FRAME_BYTES,
-        )
-        .await;
-        let _ = send.finish();
-        let _ = tokio::time::timeout(Duration::from_millis(400), conn.closed()).await;
-        conn.close(2u32.into(), b"bad-passcode");
-        return Ok(());
+    let clean_name = sanitize_display_name(&display_name, &peer_id);
+
+    // Optional Host Approval Gate (Knock Queue)
+    let needs_approval = {
+        let st = shared.lock().map_err(|_| P2pError::Closed)?;
+        st.approval_mode == JoinApprovalMode::RequireApproval
+    };
+
+    if needs_approval {
+        write_frame(&mut send, &SyncFrame::JoinPending, 64 * 1024).await?;
+
+        let (approve_tx, approve_rx) = oneshot::channel::<bool>();
+        let locked_now = {
+            let mut st = shared.lock().map_err(|_| P2pError::Closed)?;
+            if st.room_locked {
+                true
+            } else {
+                if let Some(old) = st.pending_joins.insert(
+                    peer_id.clone(),
+                    PendingJoinEntry {
+                        info: PendingJoinRequest {
+                            peer_id: peer_id.clone(),
+                            display_name: clean_name.clone(),
+                            requested_at_ms: unix_now_ms(),
+                        },
+                        responder: approve_tx,
+                    },
+                ) {
+                    let _ = old.responder.send(false);
+                }
+                st.notify_pending_changed();
+                false
+            }
+        };
+        if locked_now {
+            reject_and_close(
+                &mut send,
+                &conn,
+                "This room is currently locked by the host.",
+                3,
+                b"locked",
+            )
+            .await;
+            return Ok(());
+        }
+
+        let approved = match tokio::time::timeout(HOST_APPROVAL_TIMEOUT, approve_rx).await {
+            Ok(Ok(true)) => true,
+            _ => {
+                if let Ok(mut st) = shared.lock()
+                    && st.pending_joins.remove(&peer_id).is_some()
+                {
+                    st.notify_pending_changed();
+                }
+                false
+            }
+        };
+
+        if !approved {
+            reject_and_close(
+                &mut send,
+                &conn,
+                "Join request was declined by the host (or timed out).",
+                5,
+                b"declined",
+            )
+            .await;
+            return Ok(());
+        }
+
+        // Re-check kick/lock right after approval in case host locked/kicked concurrently.
+        let still_allowed = {
+            let st = shared.lock().map_err(|_| P2pError::Closed)?;
+            !st.kicked_peers.contains(&peer_id) && !st.room_locked
+        };
+        if !still_allowed {
+            reject_and_close(
+                &mut send,
+                &conn,
+                "Room is no longer accepting joins.",
+                3,
+                b"locked",
+            )
+            .await;
+            return Ok(());
+        }
     }
 
-    let clean_name = sanitize_display_name(&display_name, &peer_id);
-    let (out_tx, mut out_rx) = mpsc::channel::<SyncFrame>(128);
+    let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SyncFrame>();
 
     let (assigned_role, init_state, peers_roster) = {
         let provider = {
@@ -300,7 +497,8 @@ async fn handle_host_peer_connection(
         let mut st = shared.lock().map_err(|_| P2pError::Closed)?;
         let role = st.default_join_role.clamp_joiner();
         let muted = st.muted_peers.contains(&peer_id);
-        st.peers.insert(
+        // Disconnect any stale connection from the same persistent device ID cleanly.
+        if let Some(prev) = st.peers.insert(
             peer_id.clone(),
             ConnectedPeer {
                 info: PeerInfo {
@@ -312,9 +510,15 @@ async fn handle_host_peer_connection(
                 tx: out_tx.clone(),
                 conn: conn.clone(),
             },
-        );
-        let roster = st.roster();
-        (role, init_state, roster)
+        ) {
+            prev.conn.close(0u32.into(), b"reconnected");
+        }
+        (role, init_state, st.roster())
+    };
+
+    let doc_kind = {
+        let st = shared.lock().map_err(|_| P2pError::Closed)?;
+        st.doc_kind
     };
 
     write_frame(
@@ -336,7 +540,7 @@ async fn handle_host_peer_connection(
         st.broadcast_roster();
     }
 
-    // Spawn dedicated writer task for this peer
+    // Dedicated writer task for bi-directional CRDT/control stream (never drops CRDT frames).
     let writer_handle = tokio::spawn(async move {
         while let Some(frame) = out_rx.recv().await {
             if write_frame(&mut send, &frame, MAX_SYNC_FRAME_BYTES)
@@ -349,7 +553,51 @@ async fn handle_host_peer_connection(
         let _ = send.finish();
     });
 
-    // Reader loop: enforce Host-Authoritative permissions on every incoming frame
+    // Dedicated unidirectional stream receiver for large media assets (zero HOL blocking!).
+    let uni_shared = shared.clone();
+    let uni_conn = conn.clone();
+    let uni_peer_id = peer_id.clone();
+    let uni_handle = tokio::spawn(async move {
+        while let Ok(mut uni_recv) = uni_conn.accept_uni().await {
+            let mut tag = [0u8; 1];
+            if uni_recv.read_exact(&mut tag).await.is_err() || tag[0] != ASSET_UNI_STREAM_TAG {
+                continue;
+            }
+            let Ok(Some(AssetTransfer { name, bytes })) =
+                read_frame::<AssetTransfer>(&mut uni_recv, MAX_SYNC_FRAME_BYTES).await
+            else {
+                continue;
+            };
+            if !is_safe_asset_name(&name) || bytes.len() > MAX_ASSET_BLOB_BYTES {
+                continue;
+            }
+            let (authorized, relay_conns, ev_tx) = {
+                let Ok(st) = uni_shared.lock() else {
+                    break;
+                };
+                let can_edit = st
+                    .peers
+                    .get(&uni_peer_id)
+                    .is_some_and(|p| p.info.role.can_edit());
+                if !can_edit {
+                    continue;
+                }
+                (
+                    true,
+                    st.peer_connections_except(Some(&uni_peer_id)),
+                    st.event_tx.clone(),
+                )
+            };
+            if authorized {
+                for other_conn in relay_conns {
+                    spawn_send_asset_uni(other_conn, name.clone(), bytes.clone());
+                }
+                let _ = ev_tx.send(RoomEvent::RemoteAssetBlob { name, bytes });
+            }
+        }
+    });
+
+    // Reader loop: enforce Host-Authoritative permissions on every incoming control/CRDT frame.
     while let Ok(Some(frame)) = read_frame::<SyncFrame>(&mut recv, MAX_SYNC_FRAME_BYTES).await {
         match frame {
             SyncFrame::CrdtUpdate { bytes } => {
@@ -375,28 +623,14 @@ async fn handle_host_peer_connection(
                     }
                 }
             }
-            SyncFrame::AssetBlob { name, bytes } => {
-                let authorized = {
-                    let st = shared.lock().ok();
-                    st.and_then(|s| s.peers.get(&peer_id).map(|p| p.info.role.can_edit()))
-                        .unwrap_or(false)
-                };
-                if authorized
-                    && !name.is_empty()
-                    && !name.contains('/')
-                    && !name.contains('\\')
-                    && !name.contains("..")
-                    && bytes.len() <= 20 * 1024 * 1024
+            SyncFrame::VersionVector { vv } => {
+                if vv.len() <= 256 * 1024
                     && let Ok(st) = shared.lock()
                 {
-                    st.broadcast_frame_except(
-                        Some(&peer_id),
-                        SyncFrame::AssetBlob {
-                            name: name.clone(),
-                            bytes: bytes.clone(),
-                        },
-                    );
-                    let _ = st.event_tx.send(RoomEvent::RemoteAssetBlob { name, bytes });
+                    let _ = st.event_tx.send(RoomEvent::PeerVersionVector {
+                        from_peer_id: peer_id.clone(),
+                        vv,
+                    });
                 }
             }
             _ => {}
@@ -404,7 +638,9 @@ async fn handle_host_peer_connection(
     }
 
     writer_handle.abort();
+    uni_handle.abort();
     if let Ok(mut st) = shared.lock()
+        && st.peers.get(&peer_id).is_some_and(|p| p.conn.stable_id() == conn.stable_id())
         && st.peers.remove(&peer_id).is_some()
     {
         st.broadcast_roster();
@@ -428,15 +664,17 @@ enum SessionRoleRuntime {
         my_role: Arc<Mutex<PermissionTier>>,
         am_muted: Arc<Mutex<bool>>,
         peers: Arc<Mutex<Vec<PeerInfo>>>,
-        out_tx: mpsc::Sender<SyncFrame>,
+        out_tx: mpsc::UnboundedSender<SyncFrame>,
         host_conn: Connection,
         reader_task: tokio::task::JoinHandle<()>,
         writer_task: tokio::task::JoinHandle<()>,
+        uni_task: tokio::task::JoinHandle<()>,
     },
 }
 
 /// Active Note Friend P2P room (Host or Joiner) combining:
-/// - `iroh 1.7` QUIC Star Topology for `loro` CRDT sync + binary assets + Permission enforcement
+/// - `iroh 1.7` QUIC Star Topology for `loro` CRDT sync + VersionVector anti-entropy + Permission enforcement
+/// - Dedicated QUIC unidirectional streams for binary media assets (zero HOL blocking)
 /// - `iroh-gossip` Pub/Sub for signed Room Chat with rate limiting + Host Mute / Kick
 pub struct NoteFriendSession {
     pub doc_kind: RoomDocKind,
@@ -459,7 +697,8 @@ impl NoteFriendSession {
         cfg: HostRoomConfig,
     ) -> P2pResult<(Self, mpsc::UnboundedReceiver<RoomEvent>)> {
         let memory_lookup = MemoryLookup::new();
-        let endpoint = build_endpoint(cfg.network, memory_lookup.clone()).await?;
+        let endpoint =
+            build_endpoint(cfg.network, memory_lookup.clone(), cfg.device_secret_key).await?;
         if cfg.network == NetworkProfile::Default {
             let _ = tokio::time::timeout(Duration::from_secs(4), endpoint.online()).await;
         }
@@ -499,8 +738,11 @@ impl NoteFriendSession {
             host_display_name: display_name.clone(),
             passcode_key,
             default_join_role: cfg.default_join_role.clamp_joiner(),
+            approval_mode: cfg.approval_mode,
+            room_locked: false,
             snapshot_provider: cfg.snapshot_provider,
             peers: HashMap::new(),
+            pending_joins: HashMap::new(),
             muted_peers: HashSet::new(),
             kicked_peers: HashSet::new(),
             event_tx: event_tx.clone(),
@@ -567,7 +809,7 @@ impl NoteFriendSession {
         let memory_lookup = MemoryLookup::new();
         memory_lookup.add_endpoint_info(parsed.host_addr.clone());
 
-        let endpoint = build_endpoint(cfg.network, memory_lookup).await?;
+        let endpoint = build_endpoint(cfg.network, memory_lookup, cfg.device_secret_key).await?;
         if cfg.network == NetworkProfile::Default {
             let _ = tokio::time::timeout(Duration::from_secs(4), endpoint.online()).await;
         }
@@ -582,30 +824,79 @@ impl NoteFriendSession {
             .accept(GOSSIP_ALPN, gossip.clone())
             .spawn();
 
-        let conn = endpoint
-            .connect(parsed.host_addr.clone(), NOTE_FRIEND_ALPN)
-            .await
-            .map_err(|e| P2pError::Transport(format!("failed connecting to host: {e}")))?;
+        let conn = match tokio::time::timeout(
+            JOINER_CONNECT_TIMEOUT,
+            endpoint.connect(parsed.host_addr.clone(), NOTE_FRIEND_ALPN),
+        )
+        .await
+        {
+            Ok(Ok(c)) => c,
+            Ok(Err(e)) => {
+                let _ = router.shutdown().await;
+                return Err(P2pError::Transport(format!(
+                    "failed connecting to host: {e}"
+                )));
+            }
+            Err(_) => {
+                let _ = router.shutdown().await;
+                return Err(P2pError::Transport(
+                    "timed out connecting to host".to_string(),
+                ));
+            }
+        };
 
-        let (mut send, mut recv) = conn
-            .open_bi()
-            .await
-            .map_err(|e| P2pError::Transport(format!("failed opening sync stream: {e}")))?;
+        let (mut send, mut recv) = match conn.open_bi().await {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = router.shutdown().await;
+                return Err(P2pError::Transport(format!(
+                    "failed opening sync stream: {e}"
+                )));
+            }
+        };
 
         // QUIC bidirectional streams are lazy on the wire: the initiator must write at least
         // 1 byte so the Host's `accept_bi()` returns immediately.
-        send.write_all(&[1u8])
-            .await
-            .map_err(|e| P2pError::Transport(format!("stream preamble failed: {e}")))?;
-
-        let Some(SyncFrame::Challenge {
-            nonce,
-            requires_passcode,
-            ..
-        }) = read_frame::<SyncFrame>(&mut recv, 64 * 1024).await?
-        else {
+        if let Err(e) = send.write_all(&[1u8]).await {
             let _ = router.shutdown().await;
-            return Err(P2pError::AuthFailed("host did not send challenge".to_string()));
+            return Err(P2pError::Transport(format!("stream preamble failed: {e}")));
+        }
+
+        let first_frame = match tokio::time::timeout(
+            JOINER_CONNECT_TIMEOUT,
+            read_frame::<SyncFrame>(&mut recv, 64 * 1024),
+        )
+        .await
+        {
+            Ok(Ok(frame)) => frame,
+            Ok(Err(e)) => {
+                let _ = router.shutdown().await;
+                return Err(e);
+            }
+            Err(_) => {
+                let _ = router.shutdown().await;
+                return Err(P2pError::Transport(
+                    "timed out waiting for host challenge".to_string(),
+                ));
+            }
+        };
+
+        let (nonce, requires_passcode) = match first_frame {
+            Some(SyncFrame::Challenge {
+                nonce,
+                requires_passcode,
+                ..
+            }) => (nonce, requires_passcode),
+            Some(SyncFrame::JoinRejected { reason }) => {
+                let _ = router.shutdown().await;
+                return Err(P2pError::JoinRejected(reason));
+            }
+            _ => {
+                let _ = router.shutdown().await;
+                return Err(P2pError::AuthFailed(
+                    "host did not send challenge".to_string(),
+                ));
+            }
         };
 
         let auth_tag = if requires_passcode {
@@ -626,7 +917,7 @@ impl NoteFriendSession {
             None
         };
 
-        write_frame(
+        if let Err(e) = write_frame(
             &mut send,
             &SyncFrame::JoinRequest {
                 display_name: display_name.clone(),
@@ -634,35 +925,68 @@ impl NoteFriendSession {
             },
             64 * 1024,
         )
-        .await?;
+        .await
+        {
+            let _ = router.shutdown().await;
+            return Err(e);
+        }
 
-        let accepted = match read_frame::<SyncFrame>(&mut recv, MAX_SYNC_FRAME_BYTES).await? {
-            Some(SyncFrame::JoinAccepted {
-                assigned_role,
-                doc_kind,
-                room_title,
-                initial_crdt_snapshot,
-                embedded_pdf,
-                work_assets,
-                peers,
-            }) => (
-                assigned_role,
-                doc_kind,
-                room_title,
-                initial_crdt_snapshot,
-                embedded_pdf,
-                work_assets,
-                peers,
-            ),
-            Some(SyncFrame::JoinRejected { reason }) => {
-                let _ = router.shutdown().await;
-                return Err(P2pError::JoinRejected(reason));
-            }
-            _ => {
-                let _ = router.shutdown().await;
-                return Err(P2pError::AuthFailed(
-                    "unexpected handshake response from host".to_string(),
-                ));
+        // Wait for Host response (supports optional `JoinPending` while Host approves!)
+        let mut wait_timeout = JOINER_CONNECT_TIMEOUT;
+        let accepted = loop {
+            let reply = match tokio::time::timeout(
+                wait_timeout,
+                read_frame::<SyncFrame>(&mut recv, MAX_SYNC_FRAME_BYTES),
+            )
+            .await
+            {
+                Ok(Ok(frame)) => frame,
+                Ok(Err(e)) => {
+                    let _ = router.shutdown().await;
+                    return Err(e);
+                }
+                Err(_) => {
+                    let _ = router.shutdown().await;
+                    return Err(P2pError::Transport(
+                        "timed out waiting for host approval/response".to_string(),
+                    ));
+                }
+            };
+
+            match reply {
+                Some(SyncFrame::JoinPending) => {
+                    wait_timeout = JOINER_APPROVAL_WAIT_TIMEOUT;
+                    continue;
+                }
+                Some(SyncFrame::JoinAccepted {
+                    assigned_role,
+                    doc_kind,
+                    room_title,
+                    initial_crdt_snapshot,
+                    embedded_pdf,
+                    work_assets,
+                    peers,
+                }) => {
+                    break (
+                        assigned_role,
+                        doc_kind,
+                        room_title,
+                        initial_crdt_snapshot,
+                        embedded_pdf,
+                        work_assets,
+                        peers,
+                    );
+                }
+                Some(SyncFrame::JoinRejected { reason }) => {
+                    let _ = router.shutdown().await;
+                    return Err(P2pError::JoinRejected(reason));
+                }
+                _ => {
+                    let _ = router.shutdown().await;
+                    return Err(P2pError::AuthFailed(
+                        "unexpected handshake response from host".to_string(),
+                    ));
+                }
             }
         };
 
@@ -677,7 +1001,10 @@ impl NoteFriendSession {
         ) = accepted;
 
         let topic = gossip
-            .subscribe_and_join(TopicId::from_bytes(parsed.gossip_topic), vec![host_endpoint_id])
+            .subscribe_and_join(
+                TopicId::from_bytes(parsed.gossip_topic),
+                vec![host_endpoint_id],
+            )
             .await
             .map_err(|e| P2pError::Transport(format!("gossip join failed: {e}")))?;
         let (gossip_sender, gossip_receiver) = topic.split();
@@ -722,7 +1049,7 @@ impl NoteFriendSession {
             Some((my_peer_id.clone(), am_muted.clone())),
         ));
 
-        let (out_tx, mut out_rx) = mpsc::channel::<SyncFrame>(128);
+        let (out_tx, mut out_rx) = mpsc::unbounded_channel::<SyncFrame>();
         let writer_task = tokio::spawn(async move {
             while let Some(frame) = out_rx.recv().await {
                 if write_frame(&mut send, &frame, MAX_SYNC_FRAME_BYTES)
@@ -735,6 +1062,25 @@ impl NoteFriendSession {
             let _ = send.finish();
         });
 
+        // Dedicated QUIC uni-stream receiver for binary media assets sent by Host/peers.
+        let uni_conn = conn.clone();
+        let uni_ev = event_tx.clone();
+        let uni_task = tokio::spawn(async move {
+            while let Ok(mut uni_recv) = uni_conn.accept_uni().await {
+                let mut tag = [0u8; 1];
+                if uni_recv.read_exact(&mut tag).await.is_err() || tag[0] != ASSET_UNI_STREAM_TAG {
+                    continue;
+                }
+                if let Ok(Some(AssetTransfer { name, bytes })) =
+                    read_frame::<AssetTransfer>(&mut uni_recv, MAX_SYNC_FRAME_BYTES).await
+                    && is_safe_asset_name(&name)
+                    && bytes.len() <= MAX_ASSET_BLOB_BYTES
+                {
+                    let _ = uni_ev.send(RoomEvent::RemoteAssetBlob { name, bytes });
+                }
+            }
+        });
+
         let reader_role = my_role.clone();
         let reader_muted = am_muted.clone();
         let reader_peers = peers_arc.clone();
@@ -744,7 +1090,8 @@ impl NoteFriendSession {
         let host_id_str = host_endpoint_id.to_string();
         let reader_task = tokio::spawn(async move {
             let mut kicked_reason: Option<String> = None;
-            while let Ok(Some(frame)) = read_frame::<SyncFrame>(&mut recv, MAX_SYNC_FRAME_BYTES).await {
+            while let Ok(Some(frame)) = read_frame::<SyncFrame>(&mut recv, MAX_SYNC_FRAME_BYTES).await
+            {
                 match frame {
                     SyncFrame::CrdtUpdate { bytes } => {
                         let _ = reader_ev.send(RoomEvent::RemoteCrdtUpdate {
@@ -753,11 +1100,14 @@ impl NoteFriendSession {
                             bytes,
                         });
                     }
+                    SyncFrame::VersionVector { vv } => {
+                        let _ = reader_ev.send(RoomEvent::PeerVersionVector {
+                            from_peer_id: host_id_str.clone(),
+                            vv,
+                        });
+                    }
                     SyncFrame::AuthoritativeSnapshot { bytes, notice } => {
                         let _ = reader_ev.send(RoomEvent::AuthoritativeSnapshot { bytes, notice });
-                    }
-                    SyncFrame::AssetBlob { name, bytes } => {
-                        let _ = reader_ev.send(RoomEvent::RemoteAssetBlob { name, bytes });
                     }
                     SyncFrame::PeerRoster { peers } => {
                         let mut role_now = PermissionTier::ViewOnly;
@@ -828,8 +1178,8 @@ impl NoteFriendSession {
                     _ => {}
                 }
             }
-            let reason = kicked_reason
-                .unwrap_or_else(|| "Disconnected from host.".to_string());
+            let reason =
+                kicked_reason.unwrap_or_else(|| "Disconnected from host.".to_string());
             let _ = reader_ev.send(RoomEvent::Disconnected { reason });
         });
 
@@ -854,6 +1204,7 @@ impl NoteFriendSession {
                     host_conn: conn,
                     reader_task,
                     writer_task,
+                    uni_task,
                 },
             },
             event_rx,
@@ -873,7 +1224,37 @@ impl NoteFriendSession {
     pub fn am_muted(&self) -> bool {
         match &self.runtime {
             SessionRoleRuntime::Host { .. } => false,
-            SessionRoleRuntime::Joiner { am_muted, .. } => am_muted.lock().map(|m| *m).unwrap_or(false),
+            SessionRoleRuntime::Joiner { am_muted, .. } => {
+                am_muted.lock().map(|m| *m).unwrap_or(false)
+            }
+        }
+    }
+
+    pub fn room_locked(&self) -> bool {
+        match &self.runtime {
+            SessionRoleRuntime::Host { shared } => {
+                shared.lock().map(|s| s.room_locked).unwrap_or(false)
+            }
+            SessionRoleRuntime::Joiner { .. } => false,
+        }
+    }
+
+    pub fn approval_mode(&self) -> JoinApprovalMode {
+        match &self.runtime {
+            SessionRoleRuntime::Host { shared } => shared
+                .lock()
+                .map(|s| s.approval_mode)
+                .unwrap_or(JoinApprovalMode::Open),
+            SessionRoleRuntime::Joiner { .. } => JoinApprovalMode::Open,
+        }
+    }
+
+    pub fn pending_joins(&self) -> Vec<PendingJoinRequest> {
+        match &self.runtime {
+            SessionRoleRuntime::Host { shared } => {
+                shared.lock().map(|s| s.pending_list()).unwrap_or_default()
+            }
+            SessionRoleRuntime::Joiner { .. } => Vec::new(),
         }
     }
 
@@ -908,6 +1289,54 @@ impl NoteFriendSession {
         }
     }
 
+    /// Host-only: locks or unlocks the room to block new joiners while keeping active peers connected.
+    pub fn set_room_locked(&self, locked: bool) -> P2pResult<()> {
+        let SessionRoleRuntime::Host { shared } = &self.runtime else {
+            return Err(P2pError::PermissionDenied(
+                "Only the room host can lock or unlock the room.".to_string(),
+            ));
+        };
+        let mut st = shared.lock().map_err(|_| P2pError::Closed)?;
+        st.room_locked = locked;
+        if locked && !st.pending_joins.is_empty() {
+            for (_, entry) in st.pending_joins.drain() {
+                let _ = entry.responder.send(false);
+            }
+            st.notify_pending_changed();
+        }
+        Ok(())
+    }
+
+    /// Host-only: switches between open entry and host-approval knock queue live.
+    pub fn set_approval_mode(&self, mode: JoinApprovalMode) -> P2pResult<()> {
+        let SessionRoleRuntime::Host { shared } = &self.runtime else {
+            return Err(P2pError::PermissionDenied(
+                "Only the room host can change approval mode.".to_string(),
+            ));
+        };
+        let mut st = shared.lock().map_err(|_| P2pError::Closed)?;
+        st.approval_mode = mode;
+        Ok(())
+    }
+
+    /// Host-only: approves or declines a waiting peer in the knock queue.
+    pub fn respond_join_request(&self, peer_id: &str, approve: bool) -> P2pResult<()> {
+        let SessionRoleRuntime::Host { shared } = &self.runtime else {
+            return Err(P2pError::PermissionDenied(
+                "Only the room host can approve join requests.".to_string(),
+            ));
+        };
+        let mut st = shared.lock().map_err(|_| P2pError::Closed)?;
+        let Some(entry) = st.pending_joins.remove(peer_id) else {
+            return Err(P2pError::Transport(
+                "join request is no longer pending".to_string(),
+            ));
+        };
+        let _ = entry.responder.send(approve);
+        st.notify_pending_changed();
+        Ok(())
+    }
+
     /// Sends an incremental `loro` CRDT update to peers (Host fans out to all; Joiner sends to Host).
     pub fn send_crdt_update(&self, bytes: Vec<u8>) -> P2pResult<()> {
         if bytes.is_empty() {
@@ -925,8 +1354,38 @@ impl NoteFriendSession {
                 Ok(())
             }
             SessionRoleRuntime::Joiner { out_tx, .. } => out_tx
-                .try_send(SyncFrame::CrdtUpdate { bytes })
+                .send(SyncFrame::CrdtUpdate { bytes })
                 .map_err(|_| P2pError::Closed),
+        }
+    }
+
+    /// Advertises our current `loro` `VersionVector` to reconcile any missing deltas.
+    pub fn send_version_vector(&self, vv: Vec<u8>) -> P2pResult<()> {
+        if vv.is_empty() {
+            return Ok(());
+        }
+        match &self.runtime {
+            SessionRoleRuntime::Host { shared } => {
+                let st = shared.lock().map_err(|_| P2pError::Closed)?;
+                st.broadcast_frame_except(None, SyncFrame::VersionVector { vv });
+                Ok(())
+            }
+            SessionRoleRuntime::Joiner { out_tx, .. } => out_tx
+                .send(SyncFrame::VersionVector { vv })
+                .map_err(|_| P2pError::Closed),
+        }
+    }
+
+    /// Host-only: sends a targeted CRDT delta to one specific peer (used for VersionVector catch-up).
+    pub fn host_send_crdt_update_to(&self, target_peer_id: &str, bytes: Vec<u8>) {
+        if bytes.is_empty() {
+            return;
+        }
+        if let SessionRoleRuntime::Host { shared } = &self.runtime
+            && let Ok(st) = shared.lock()
+            && let Some(peer) = st.peers.get(target_peer_id)
+        {
+            let _ = peer.tx.send(SyncFrame::CrdtUpdate { bytes });
         }
     }
 
@@ -939,7 +1398,7 @@ impl NoteFriendSession {
         }
     }
 
-    /// Host-only: sends an authoritative full snapshot back to a specific peer (anti-grief rollback).
+    /// Host-only: sends an authoritative full snapshot back to a specific peer.
     pub fn host_send_authoritative_snapshot(
         &self,
         target_peer_id: &str,
@@ -952,26 +1411,36 @@ impl NoteFriendSession {
         {
             let _ = peer
                 .tx
-                .try_send(SyncFrame::AuthoritativeSnapshot { bytes, notice });
+                .send(SyncFrame::AuthoritativeSnapshot { bytes, notice });
         }
     }
 
-    /// Sends a newly embedded `.work` binary asset to peers.
+    /// Sends a newly embedded `.work` binary asset over a dedicated QUIC unidirectional stream
+    /// so large uploads never block real-time CRDT strokes.
     pub fn send_asset_blob(&self, name: String, bytes: Vec<u8>) -> P2pResult<()> {
         if !self.my_role().can_edit() {
             return Err(P2pError::PermissionDenied(
                 "View Only peers cannot upload assets.".to_string(),
             ));
         }
+        if !is_safe_asset_name(&name) || bytes.len() > MAX_ASSET_BLOB_BYTES {
+            return Err(P2pError::Codec("invalid asset name or size".to_string()));
+        }
         match &self.runtime {
             SessionRoleRuntime::Host { shared } => {
-                let st = shared.lock().map_err(|_| P2pError::Closed)?;
-                st.broadcast_frame_except(None, SyncFrame::AssetBlob { name, bytes });
+                let conns = {
+                    let st = shared.lock().map_err(|_| P2pError::Closed)?;
+                    st.peer_connections_except(None)
+                };
+                for conn in conns {
+                    spawn_send_asset_uni(conn, name.clone(), bytes.clone());
+                }
                 Ok(())
             }
-            SessionRoleRuntime::Joiner { out_tx, .. } => out_tx
-                .try_send(SyncFrame::AssetBlob { name, bytes })
-                .map_err(|_| P2pError::Closed),
+            SessionRoleRuntime::Joiner { host_conn, .. } => {
+                spawn_send_asset_uni(host_conn.clone(), name, bytes);
+                Ok(())
+            }
         }
     }
 
@@ -1026,7 +1495,7 @@ impl NoteFriendSession {
             return Err(P2pError::Transport("peer not found in room".to_string()));
         };
         peer.info.role = clamped;
-        let _ = peer.tx.try_send(SyncFrame::RoleUpdated { role: clamped });
+        let _ = peer.tx.send(SyncFrame::RoleUpdated { role: clamped });
         st.broadcast_roster();
         Ok(())
     }
@@ -1047,7 +1516,7 @@ impl NoteFriendSession {
             }
             if let Some(peer) = st.peers.get_mut(peer_id) {
                 peer.info.muted = muted;
-                let _ = peer.tx.try_send(SyncFrame::ModerationNotice { muted });
+                let _ = peer.tx.send(SyncFrame::ModerationNotice { muted });
             }
             st.broadcast_roster();
         }
@@ -1093,13 +1562,10 @@ impl NoteFriendSession {
             cs.rate_limiter.remove_peer(peer_id);
         }
         if let Some(peer) = kicked_peer {
-            let _ = peer
-                .tx
-                .send(SyncFrame::Kicked {
-                    reason: reason.to_string(),
-                })
-                .await;
-            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = peer.tx.send(SyncFrame::Kicked {
+                reason: reason.to_string(),
+            });
+            tokio::time::sleep(Duration::from_millis(50)).await;
             peer.conn.close(1u32.into(), b"kicked");
         }
         let packet = ChatPacket::Moderation {
@@ -1119,6 +1585,9 @@ impl NoteFriendSession {
         match &self.runtime {
             SessionRoleRuntime::Host { shared } => {
                 if let Ok(mut st) = shared.lock() {
+                    for (_, entry) in st.pending_joins.drain() {
+                        let _ = entry.responder.send(false);
+                    }
                     for (_, peer) in st.peers.drain() {
                         peer.conn.close(0u32.into(), b"host-closed");
                     }
@@ -1128,10 +1597,12 @@ impl NoteFriendSession {
                 host_conn,
                 reader_task,
                 writer_task,
+                uni_task,
                 ..
             } => {
                 reader_task.abort();
                 writer_task.abort();
+                uni_task.abort();
                 host_conn.close(0u32.into(), b"peer-left");
             }
         }
@@ -1146,13 +1617,17 @@ impl NoteFriendSession {
 async fn build_endpoint(
     network: NetworkProfile,
     memory_lookup: MemoryLookup,
+    device_secret_key: Option<[u8; 32]>,
 ) -> P2pResult<Endpoint> {
-    let builder = match network {
+    let mut builder = match network {
         NetworkProfile::Default => Endpoint::builder(presets::N0).address_lookup(memory_lookup),
         NetworkProfile::LoopbackOnly => Endpoint::builder(presets::Minimal)
             .address_lookup(memory_lookup)
             .relay_mode(RelayMode::Disabled),
     };
+    if let Some(key_bytes) = device_secret_key {
+        builder = builder.secret_key(SecretKey::from_bytes(&key_bytes));
+    }
     builder
         .bind()
         .await
@@ -1234,11 +1709,7 @@ async fn run_gossip_receive_loop(
                     sender_id: from_id.clone(),
                     sender_name: sanitize_display_name(&sender_name, &from_id),
                     text: clean_text,
-                    timestamp_ms: if timestamp_ms > 0 {
-                        timestamp_ms
-                    } else {
-                        unix_now_ms()
-                    },
+                    timestamp_ms,
                     is_system: false,
                 };
                 if let Ok(mut c) = chat_state.lock() {

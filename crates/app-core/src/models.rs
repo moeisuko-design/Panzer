@@ -80,12 +80,19 @@ pub struct HistoryEntry {
     pub visited_at: i64,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] //น่าจะะดีนะที่มีAiในสมุดNote/Work
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     pub adblock_enabled: bool,
     pub phishing_protection_enabled: bool,
     pub study_focus_enabled: bool,
+    pub tools_enabled: bool,
+    pub tool_calculator_enabled: bool,
+    pub tool_popout_enabled: bool,
+    pub tool_timer_enabled: bool,
+    pub tool_translate_enabled: bool,
+    pub tool_vanishing_pen_enabled: bool,
+    pub developer_tools_enabled: bool,
     pub show_fps: bool,
     pub default_search_engine: String,
     pub ai_provider: String,
@@ -93,14 +100,21 @@ pub struct AppSettings {
     pub ai_model: String,
 }
 
-impl Default for AppSettings { //Provider พร้อม | Local พร้อม
+impl Default for AppSettings {
     fn default() -> Self {
         Self {
             adblock_enabled: true,
             phishing_protection_enabled: true,
             study_focus_enabled: false,
+            tools_enabled: true,
+            tool_calculator_enabled: true,
+            tool_popout_enabled: true,
+            tool_timer_enabled: true,
+            tool_translate_enabled: true,
+            tool_vanishing_pen_enabled: true,
+            developer_tools_enabled: true,
             show_fps: false,
-            default_search_engine: "duckduckgo".to_string(), //ใช้ duckduckgo ละกัน
+            default_search_engine: "duckduckgo".to_string(),
             ai_provider: "ollama".to_string(),
             ai_endpoint: "http://127.0.0.1:11434".to_string(),
             ai_model: "llama3.2".to_string(),
