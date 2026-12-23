@@ -32,7 +32,7 @@ By install, you can install directly from our `Github`, and open our program ins
 
 # Browser
 
-Built-in Browser inside app, and built-in adblocker and phishing blackklist for quality research and study, our browser offer `Google` and `DuckDuckGo` search engine. We recommend to use `DuckDuckGo` for privacy travel website
+Built-in Browser inside app, and built-in adblocker and phishing blacklist for quality research and study, our browser offer `Google` and `DuckDuckGo` search engine. We recommend to use `DuckDuckGo` for privacy travel website
 
 ---
 
