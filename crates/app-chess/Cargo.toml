@@ -1,0 +1,10 @@
+[package]
+name = "app-chess"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-core.workspace = true
+app-p2p.workspace = true
+serde.workspace = true
+thiserror.workspace = true

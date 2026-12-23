@@ -1,0 +1,19 @@
+[package]
+name = "app-note-work"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-core.workspace = true
+app-p2p.workspace = true
+app-calc.workspace = true
+app-ai.workspace = true
+rstar.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip.workspace = true
+pdfium-render.workspace = true
+png.workspace = true
+flate2.workspace = true
+loro.workspace = true

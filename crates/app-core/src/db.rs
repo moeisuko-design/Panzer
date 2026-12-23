@@ -19,12 +19,15 @@ pub enum DbError {
 pub type DbResult<T> = Result<T, DbError>;
 
 const SETTINGS_KEY: &str = "app_settings_v1";
+const SCHEMA_VERSION: i64 = 1;
+const MAX_HISTORY_ENTRIES: i64 = 5_000;
+const HISTORY_DEDUP_WINDOW_MS: i64 = 5 * 60 * 1000;
 
 pub struct CoreDb {
     conn: Connection,
 }
 
-impl CoreDb { //เปิดไฟล์ db จริงบนเครื่อง (ถ้ายังไม่มีจะสร้างให้) แล้วสั่ง init_schema() สร้างตารางทั้ง 3 อันอัตโนมัติ - Moei
+impl CoreDb { //เปิดไฟล์ meitnerium.db จริงบนเครื่อง (ถ้ายังไม่มีจะสร้างให้) แล้วสั่ง init_schema() สร้างตารางทั้ง 3 อันอัตโนมัติ - Moei
     pub fn open(path: &Path) -> DbResult<Self> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
@@ -48,6 +51,7 @@ impl CoreDb { //เปิดไฟล์ db จริงบนเครื่อ
             PRAGMA journal_mode = WAL;
             PRAGMA synchronous = NORMAL;
             PRAGMA foreign_keys = ON;
+            PRAGMA busy_timeout = 5000;
 
             CREATE TABLE IF NOT EXISTS recent_files (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -84,6 +88,14 @@ impl CoreDb { //เปิดไฟล์ db จริงบนเครื่อ
             );
             ",
         )?;
+
+        let current_version: i64 =
+            self.conn
+                .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if current_version < SCHEMA_VERSION {
+            self.conn
+                .execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION};"))?;
+        }
         Ok(())
     }
 
@@ -229,17 +241,77 @@ impl CoreDb { //เปิดไฟล์ db จริงบนเครื่อ
 
     pub fn record_history(&self, url: &str, title: &str) -> DbResult<HistoryEntry> {
         let now = unix_now_ms();
+
+        // Deduplicate immediate consecutive visits/reloads of the same URL within 5 minutes.
+        let latest: Option<(i64, String, i64)> = self
+            .conn
+            .query_row(
+                "SELECT id, url, visited_at FROM history ORDER BY id DESC LIMIT 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+
+        if let Some((last_id, last_url, last_visited_at)) = latest
+            && last_url == url
+            && now.saturating_sub(last_visited_at) <= HISTORY_DEDUP_WINDOW_MS
+        {
+            self.conn.execute(
+                "UPDATE history SET title = ?1, visited_at = ?2 WHERE id = ?3",
+                params![title, now, last_id],
+            )?;
+            return Ok(HistoryEntry {
+                id: last_id,
+                url: url.to_string(),
+                title: title.to_string(),
+                visited_at: now,
+            });
+        }
+
         self.conn.execute(
             "INSERT INTO history (url, title, visited_at) VALUES (?1, ?2, ?3)",
             params![url, title, now],
         )?;
         let id = self.conn.last_insert_rowid();
+
+        // Keep history table bounded so SQLite stays lightweight over long-term use.
+        self.conn.execute(
+            "
+            DELETE FROM history
+            WHERE id NOT IN (
+                SELECT id FROM history ORDER BY visited_at DESC, id DESC LIMIT ?1
+            )
+            ",
+            params![MAX_HISTORY_ENTRIES],
+        )?;
+
         Ok(HistoryEntry {
             id,
             url: url.to_string(),
             title: title.to_string(),
             visited_at: now,
         })
+    }
+
+    /// Updates the title of the most recent history entry matching `url`
+    /// (called when `on_document_title_changed` arrives after `PageLoadEvent::Finished`).
+    pub fn update_recent_history_title(&self, url: &str, title: &str) -> DbResult<bool> {
+        let latest_id: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT id FROM history WHERE url = ?1 ORDER BY visited_at DESC, id DESC LIMIT 1",
+                params![url],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(id) = latest_id else {
+            return Ok(false);
+        };
+        let changed = self.conn.execute(
+            "UPDATE history SET title = ?1 WHERE id = ?2",
+            params![title, id],
+        )?;
+        Ok(changed > 0)
     }
 
     pub fn list_history(&self, limit: usize) -> DbResult<Vec<HistoryEntry>> {
@@ -269,12 +341,13 @@ impl CoreDb { //เปิดไฟล์ db จริงบนเครื่อ
     }
 
     pub fn search_history(&self, query: &str, limit: usize) -> DbResult<Vec<HistoryEntry>> {
-        let pattern = format!("%{query}%");
+        let escaped = escape_like_pattern(query);
+        let pattern = format!("%{escaped}%");
         let mut stmt = self.conn.prepare(
             "
             SELECT id, url, title, visited_at
             FROM history
-            WHERE url LIKE ?1 OR title LIKE ?1
+            WHERE url LIKE ?1 ESCAPE '\\' OR title LIKE ?1 ESCAPE '\\'
             ORDER BY visited_at DESC, id DESC
             LIMIT ?2
             ",
@@ -319,16 +392,46 @@ impl CoreDb { //เปิดไฟล์ db จริงบนเครื่อ
 
     pub fn save_settings(&self, settings: &AppSettings) -> DbResult<()> {
         let json = serde_json::to_string(settings)?;
+        self.save_kv(SETTINGS_KEY, &json)
+    }
+
+    pub fn load_kv(&self, key: &str) -> DbResult<Option<String>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM settings WHERE key = ?1",
+                params![key],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(raw)
+    }
+
+    pub fn save_kv(&self, key: &str, value: &str) -> DbResult<()> {
         self.conn.execute(
             "
             INSERT INTO settings (key, value)
             VALUES (?1, ?2)
             ON CONFLICT(key) DO UPDATE SET value = excluded.value
             ",
-            params![SETTINGS_KEY, json],
+            params![key, value],
         )?;
         Ok(())
     }
+}
+
+fn escape_like_pattern(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
 }
 
 fn unix_now_ms() -> i64 {
@@ -424,5 +527,73 @@ mod tests {
 
         let loaded = db.load_settings().unwrap();
         assert_eq!(loaded, custom);
+    }
+
+    #[test]
+    fn settings_loads_partial_legacy_json_using_defaults() {
+        let db = CoreDb::open_in_memory().expect("open in-memory db");
+        db.conn
+            .execute(
+                "INSERT INTO settings (key, value) VALUES (?1, ?2)",
+                params![SETTINGS_KEY, r#"{"adblock_enabled":false}"#],
+            )
+            .unwrap();
+
+        let loaded = db.load_settings().unwrap();
+        assert!(!loaded.adblock_enabled);
+        assert!(loaded.phishing_protection_enabled);
+        assert_eq!(loaded.default_search_engine, "duckduckgo");
+    }
+
+    #[test]
+    fn history_deduplicates_consecutive_reloads_and_updates_title() {
+        let db = CoreDb::open_in_memory().expect("open in-memory db");
+        let first = db
+            .record_history("https://doc.rust-lang.org/", "doc.rust-lang.org")
+            .unwrap();
+        let reload = db
+            .record_history("https://doc.rust-lang.org/", "doc.rust-lang.org")
+            .unwrap();
+        assert_eq!(first.id, reload.id);
+        assert_eq!(db.list_history(10).unwrap().len(), 1);
+
+        assert!(
+            db.update_recent_history_title("https://doc.rust-lang.org/", "The Rust Book")
+                .unwrap()
+        );
+        let items = db.list_history(10).unwrap();
+        assert_eq!(items[0].title, "The Rust Book");
+    }
+
+    #[test]
+    fn search_history_escapes_sql_like_wildcards() {
+        let db = CoreDb::open_in_memory().expect("open in-memory db");
+        db.record_history("https://example.edu/100percent", "100% Score")
+            .unwrap();
+        db.record_history("https://example.edu/1000", "1000 Points")
+            .unwrap();
+        db.record_history("https://example.edu/foo_bar", "foo_bar")
+            .unwrap();
+        db.record_history("https://example.edu/fooXbar", "fooXbar")
+            .unwrap();
+
+        let pct_hits = db.search_history("100%", 10).unwrap();
+        assert_eq!(pct_hits.len(), 1);
+        assert_eq!(pct_hits[0].title, "100% Score");
+
+        let underscore_hits = db.search_history("foo_bar", 10).unwrap();
+        assert_eq!(underscore_hits.len(), 1);
+        assert_eq!(underscore_hits[0].title, "foo_bar");
+    }
+
+    #[test]
+    fn kv_storage_roundtrip() {
+        let db = CoreDb::open_in_memory().expect("open in-memory db");
+        assert_eq!(db.load_kv("calc_state_v1").unwrap(), None);
+        db.save_kv("calc_state_v1", "{\"angle_mode\":\"deg\"}").unwrap();
+        assert_eq!(
+            db.load_kv("calc_state_v1").unwrap().as_deref(),
+            Some("{\"angle_mode\":\"deg\"}")
+        );
     }
 }

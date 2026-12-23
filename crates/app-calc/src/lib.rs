@@ -98,11 +98,12 @@ mod tests {
         assert_eq!(calc.evaluate("m * g").unwrap().result, "98.1");
         assert_eq!(calc.evaluate("ans + 1.9").unwrap().result, "100");
         assert_eq!(calc.evaluate("2m").unwrap().result, "20");
+        assert_eq!(calc.evaluate("m(2 + 3)").unwrap().result, "50");
 
         let json = serde_json::to_string(&calc).unwrap();
         let mut restored: CalcSession = serde_json::from_str(&json).unwrap();
-        assert_eq!(restored.snapshot().history.len(), 5);
-        assert_eq!(restored.evaluate("ans + g").unwrap().result, "29.81");
+        assert_eq!(restored.snapshot().history.len(), 6);
+        assert_eq!(restored.evaluate("ans + g").unwrap().result, "59.81");
 
         assert!(restored.delete_variable("m"));
         assert!(matches!(

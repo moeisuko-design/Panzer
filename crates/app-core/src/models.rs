@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+/// Top-level modules managed by the Meitnerium shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModuleId {
@@ -23,7 +24,7 @@ impl ModuleId {
         match self {
             Self::Dashboard => "Meitnerium",
             Self::Browser => "Meitnerium — Browser",
-            Self::NoteWork => "Meitnerium — Note & Work",
+            Self::NoteWork => "Meitnerium — Workspace",
             Self::Chess => "Meitnerium — Chess",
         }
     }
@@ -80,10 +81,12 @@ pub struct HistoryEntry {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] //น่าจะะดีนะที่มีAiในสมุดNote/Work
+#[serde(default)]
 pub struct AppSettings {
     pub adblock_enabled: bool,
     pub phishing_protection_enabled: bool,
     pub study_focus_enabled: bool,
+    pub show_fps: bool,
     pub default_search_engine: String,
     pub ai_provider: String,
     pub ai_endpoint: String,
@@ -96,7 +99,8 @@ impl Default for AppSettings { //Provider พร้อม | Local พร้อ�
             adblock_enabled: true,
             phishing_protection_enabled: true,
             study_focus_enabled: false,
-            default_search_engine: "duckduckgo".to_string(), //ใช้ duckduckgo เป็น standard ละกัน
+            show_fps: false,
+            default_search_engine: "duckduckgo".to_string(), //ใช้ duckduckgo ละกัน
             ai_provider: "ollama".to_string(),
             ai_endpoint: "http://127.0.0.1:11434".to_string(),
             ai_model: "llama3.2".to_string(),

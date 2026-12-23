@@ -39,7 +39,7 @@ pub struct StrokePoint {
 ///
 /// Ink strokes are rendered optimistically on the Canvas 2D layer first and
 /// batched into `DrawStrokePoints` to avoid per-frame IPC overhead.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] //Function หลักๆที่จะต้องมีในการใช้งานModuleของNote/Work - Moei
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] //Function หลักๆที่จะต้องมีในการใช้งานแอป - Moei
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum CoreCommand {
     PanViewport { dx: f32, dy: f32 },
@@ -57,9 +57,9 @@ pub enum CoreCommand {
     ToggleEraser,
     ExitEraser,
     EraseAt { pos: Point2D, radius: f32 },
-    DrawStrokeBegin { stroke_id: u64, start: StrokePoint },
-    DrawStrokePoints { stroke_id: u64, points: Vec<StrokePoint> },
-    DrawStrokeEnd { stroke_id: u64 },
+    DrawStrokeBegin { stroke_id: String, start: StrokePoint },
+    DrawStrokePoints { stroke_id: String, points: Vec<StrokePoint> },
+    DrawStrokeEnd { stroke_id: String },
     LassoBegin { start: Point2D },
     LassoPoints { points: Vec<Point2D> },
     LassoEnd,

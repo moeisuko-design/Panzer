@@ -296,9 +296,8 @@ fn insert_implicit_mul(raw: Vec<Token>) -> Vec<Token> {
                     TokenKind::Number(_) | TokenKind::RParen | TokenKind::Bang,
                     TokenKind::Ident(_) | TokenKind::LParen | TokenKind::Number(_),
                 ) => true,
-                // `x(2)` ONLY if `x` is NOT a known function name; known functions use `f(...)`
-                // Keep `ident(` as a function call unless we decide otherwise; e.g. `pi(2)` -> `pi * (2)`
-                (TokenKind::Ident(name), TokenKind::LParen) => is_constant_name(name),
+                // `x(2 + 3)` -> `x * (2 + 3)` for variables/constants, while keeping built-in functions `sin(30)` intact
+                (TokenKind::Ident(name), TokenKind::LParen) => !is_builtin_function(name),
                 // `x 2` -> `x * 2`, but keep `√81` / `sqrt 81` as prefix square root
                 (TokenKind::Ident(name), TokenKind::Number(_)) => {
                     !name.eq_ignore_ascii_case("sqrt")
@@ -326,5 +325,37 @@ pub fn is_constant_name(name: &str) -> bool {
     matches!(
         name.to_ascii_lowercase().as_str(),
         "pi" | "e" | "tau" | "ans"
+    )
+}
+
+pub fn is_builtin_function(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "sin"
+            | "cos"
+            | "tan"
+            | "asin"
+            | "acos"
+            | "atan"
+            | "sinh"
+            | "cosh"
+            | "tanh"
+            | "sqrt"
+            | "cbrt"
+            | "ln"
+            | "log"
+            | "log10"
+            | "log2"
+            | "exp"
+            | "abs"
+            | "floor"
+            | "ceil"
+            | "round"
+            | "fact"
+            | "deg"
+            | "rad"
+            | "pow"
+            | "min"
+            | "max"
     )
 }

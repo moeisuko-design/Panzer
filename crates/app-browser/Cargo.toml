@@ -1,0 +1,14 @@
+[package]
+name = "app-browser"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+app-core.workspace = true
+app-ai.workspace = true
+adblock.workspace = true
+arc-swap.workspace = true
+scraper.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+url.workspace = true
