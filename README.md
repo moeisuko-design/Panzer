@@ -143,7 +143,7 @@ Protects you from phishing and malware links directly inside the browser engine 
 ---
 
 ## Work
-**Work** is a space for organizing ideas. Inside the work, work let you use Post-it,Link,Table,Photo,Folder,Note and And many more, creating limitless imagination for your decide. organizing and mind maps. Work offer you a collaboration with friends.
+**Work** is a space for organizing ideas. Inside the work, work let you use Post-it,Link,Table,Photo,Folder,Note and many more, creating limitless imagination for your decide. organizing and mind maps. Work offer you a collaboration with friends.
 
 - ### Key feature
     - #### Ai Agent
