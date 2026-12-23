@@ -3,12 +3,6 @@ title: Schwartz Quartet
 
 ---
 
----
-title: Study tools
-tags: [onboarding]
-
----
-
 >[!Caution]
 >Currently Under Developing
 
